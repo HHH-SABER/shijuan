@@ -1,0 +1,3 @@
+# Marker file deployed by Shijuan Windows installers (Inno Setup / WiX MSI).
+# Signals _path_utils.is_installed_mode() to store configs in %LOCALAPPDATA%\拾卷
+# and default downloads in %USERPROFILE%\Documents\拾卷 instead of Program Files.

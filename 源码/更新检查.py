@@ -28,9 +28,54 @@ _log = _app_log.get('更新检查')
 _LOCK = threading.Lock()
 
 # 公开仓库 (与 .github/workflows/release.yml、README 同一地址; 非站点/书名信息)
-_仓库 = 'HHH-SABER/book-crawler'
+_仓库 = 'HHH-SABER/shijuan'
 _API = f'https://api.github.com/repos/{_仓库}/releases/latest'
 _发布页 = f'https://github.com/{_仓库}/releases'
+
+
+def 获取分发形态() -> str:
+    """区分当前运行形态 (source / portable / installed / standalone), 供更新提示匹配安装包。"""
+    try:
+        from _path_utils import get_distribution_mode
+        return str(get_distribution_mode())
+    except Exception as _e:
+        _log.debug(f'获取分发形态失败: {type(_e).__name__}: {_e}')
+        return 'standalone'
+
+
+def _挑选推荐资产(assets: list, 形态: str) -> dict:
+    """按运行形态从 GitHub Release assets 中推荐最匹配的下载包 (不自动下载)。"""
+    if not isinstance(assets, list):
+        return {}
+    规范 = []
+    for a in assets:
+        if not isinstance(a, dict):
+            continue
+        name = str(a.get('name', '') or '').strip()
+        url = str(a.get('browser_download_url', '') or '').strip()
+        if name and url and not name.lower().endswith('.sha256'):
+            规范.append({'名称': name, '下载页': url, '大小': int(a.get('size', 0) or 0)})
+    if not 规范:
+        return {}
+
+    def _找(谓词):
+        for it in 规范:
+            if 谓词(it['名称'].lower()):
+                return it
+        return None
+
+    if 形态 == 'installed':
+        return (
+            _找(lambda n: 'setup' in n and n.endswith('.exe'))
+            or _找(lambda n: n.endswith('.msi'))
+            or _找(lambda n: n.endswith('.exe'))
+            or {}
+        )
+    return (
+        _找(lambda n: ('portable' in n or ('setup' not in n and n.endswith('.exe'))))
+        or _找(lambda n: n.endswith('.zip') and 'adapter' not in n)
+        or {}
+    )
 
 
 def 取当前版本() -> str:
@@ -129,11 +174,15 @@ def 检查更新(超时秒: int = 10) -> dict | None:
         if not 最新:
             return None
         当前 = 取当前版本()
+        形态 = 获取分发形态()
+        推荐 = _挑选推荐资产(数据.get('assets') or [], 形态)
         return {
             '当前版': 当前 or '未知',
             '最新版': 最新.lstrip('vV'),
             '发布页': str(数据.get('html_url', '') or _发布页),
             '有新版': 有新版本(当前, 最新),
+            '分发形态': 形态,
+            '推荐资产': 推荐,
         }
     except Exception as _e:
         _log.debug(f'裸 except 吞异常: {type(_e).__name__}: {_e} (更新检查响应解析失败)')

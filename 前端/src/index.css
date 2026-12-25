@@ -1,0 +1,123 @@
+@import "tailwindcss";
+
+/* Modern Web Guidance: three-state color-scheme mapped from <meta name="color-scheme"> */
+:root {
+  color-scheme: light dark;
+
+  &:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+  }
+  &:has(> head > meta[name="color-scheme"][content="light"]) {
+    color-scheme: light;
+  }
+
+  /* Warm Ink & Paper Design Tokens via native light-dark() */
+  --bg: light-dark(#f6f4ef, #0e1015);
+  --surface: light-dark(#ffffff, #151821);
+  --surface-2: light-dark(#f1eee7, #1c202c);
+  --surface-glass: light-dark(rgba(255, 255, 255, 0.78), rgba(21, 24, 33, 0.78));
+  --border: light-dark(rgba(28, 25, 23, 0.1), rgba(255, 255, 255, 0.09));
+  --border-strong: light-dark(rgba(28, 25, 23, 0.18), rgba(255, 255, 255, 0.16));
+  --fg: light-dark(#18181b, #f4f4f5);
+  --muted: light-dark(#64625d, #9ca3af);
+  --accent: light-dark(#c25e28, #f28749);
+  --accent-soft: light-dark(rgba(194, 94, 40, 0.12), rgba(242, 135, 73, 0.16));
+  --accent-fg: #ffffff;
+  --success: light-dark(#15803d, #34d399);
+  --warning: light-dark(#b45309, #fbbf24);
+  --danger: light-dark(#b91c1c, #f87171);
+  --info: light-dark(#1d4ed8, #60a5fa);
+  --shadow-card: light-dark(
+    0 1px 2px rgba(24, 24, 27, 0.05), 0 8px 24px rgba(24, 24, 27, 0.04),
+    0 1px 2px rgba(0, 0, 0, 0.35), 0 12px 32px rgba(0, 0, 0, 0.28)
+  );
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg);
+  color: var(--fg);
+  font-family: "Inter", "PingFang SC", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
+  min-height: 100%;
+}
+
+/* Subtle ambient glow backdrop */
+.app-shell-bg {
+  background:
+    radial-gradient(900px 420px at 12% -10%, var(--accent-soft), transparent 65%),
+    radial-gradient(720px 380px at 92% 0%, light-dark(rgba(59, 130, 246, 0.06), rgba(96, 165, 250, 0.08)), transparent 60%),
+    var(--bg);
+}
+
+.glass-panel {
+  background: var(--surface-glass);
+  backdrop-filter: blur(14px);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-card);
+}
+
+.card-surface {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-card);
+}
+
+/* Native <dialog> modal scroll containment & top-layer transitions */
+dialog:modal {
+  overscroll-behavior: contain;
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: var(--fg);
+  max-width: min(92vw, 900px);
+  max-height: 88vh;
+  margin: auto;
+  overflow: visible;
+}
+
+dialog::backdrop {
+  background: rgba(8, 10, 16, 0.56);
+  backdrop-filter: blur(6px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog[open] {
+    transition: opacity 180ms ease-out, transform 200ms cubic-bezier(0.22, 1, 0.36, 1), display 180ms, overlay 180ms;
+    transition-behavior: allow-discrete;
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  @starting-style {
+    dialog[open] {
+      opacity: 0;
+      transform: translateY(10px) scale(0.98);
+    }
+  }
+  @keyframes shimmer-slide {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(200%); }
+  }
+  .progress-shimmer::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.32), transparent);
+    animation: shimmer-slide 1.8s infinite linear;
+  }
+}
+
+/* Refined scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}

@@ -33,7 +33,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 try:
-    from _path_utils import get_app_base_dir, get_state_root
+    from _path_utils import get_app_base_dir, get_state_root, is_installed_mode
 except Exception:
     def get_app_base_dir():
         """回退实现: 源码模式取项目根 (本文件位于 源码/ 下)"""
@@ -43,6 +43,10 @@ except Exception:
         """回退实现: 状态数据根 (%LOCALAPPDATA%/拾卷)"""
         return os.path.join(os.path.expanduser("~"), "AppData",
                             "Local", "拾卷")
+
+    def is_installed_mode():
+        """回退实现: 默认非安装模式"""
+        return False
 
 try:
     import 日志 as _app_log
@@ -98,12 +102,15 @@ def _环境已覆盖() -> bool:
 def 文件路径() -> str:
     """清单文件绝对路径。
 
-    优先级: 环境变量 NC_LEDGER_PATH (测试/探针/多实例隔离) > 程序基目录
-    (源码模式=项目根, EXE 模式=EXE 同级目录)。
+    优先级: 环境变量 NC_LEDGER_PATH (测试/探针/多实例隔离)
+      > 安装模式 (Program Files 只读): 状态根 `%LOCALAPPDATA%/拾卷/网站清单.txt`
+      > 源码/绿色便携模式: 程序基目录 (项目根 / EXE 同级目录)。
     """
     覆盖 = (os.environ.get(_环境覆盖变量) or '').strip()
     if 覆盖:
         return os.path.abspath(覆盖)
+    if is_installed_mode():
+        return os.path.join(get_state_root(), _文件名)
     return os.path.join(get_app_base_dir(), _文件名)
 
 

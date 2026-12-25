@@ -44,25 +44,27 @@ def get_app_base_dir() -> str:
 
 
 def get_default_output_dir() -> str:
-    """抓取结果/ 默认输出目录（写 BASE_DIR/抓取结果）。
+    """抓取结果/ 默认输出目录。
 
-    容错 (2026-10-03 修): 这里的 makedirs 原是裸调用无 try, 而本文件
-    get_state_root() 内 3 处 makedirs 都有 `except OSError: pass` —— 风格不一致,
-    且它是**启动路径上唯一会抛异常的建目录**。被 爬虫.py:6733 模块级调用
-    (导入期执行) → BASE_DIR 不可写时直接 PermissionError 崩在 import 阶段。
+    - 源码 / 绿色便携模式: 写 `BASE_DIR/抓取结果` (保持既有契约 100% 不变)
+    - Windows 安装模式 (T5.1): 写 `%USERPROFILE%\\Documents\\拾卷`
+      (主目录不可用时回落 `get_state_root()/抓取结果`), 规避 Program Files 只读限制。
 
-    触发场景 (与"是否装成安装版"无关, 现在就能踩到):
-      · EXE 放在只读介质 / U 盘只读分区 / C 盘根目录
-      · 便携模式.flag 状态下 EXE 位于受保护目录
-      · 未来若改安装版, 装到 Program Files 后 BASE_DIR 不可写 (必然触发)
-    故: 建目录失败不抛, 返回该路径让调用方在真正写入时自然报错 —— 静默返回
-    一个不存在的路径好过启动即崩, 且错误现场更靠近真正的写入动作。
+    容错 (2026-10-03 修): 建目录失败不抛, 返回该路径让调用方在真正写入时自然报错 ——
+    静默返回一个不存在的路径好过启动即崩, 且错误现场更靠近真正的写入动作。
     """
-    path = os.path.join(get_app_base_dir(), "抓取结果")
+    if is_installed_mode():
+        home = os.path.expanduser("~")
+        if home and home != "~":
+            path = os.path.join(home, "Documents", "拾卷")
+        else:
+            path = os.path.join(get_state_root(), "抓取结果")
+    else:
+        path = os.path.join(get_app_base_dir(), "抓取结果")
     try:
         os.makedirs(path, exist_ok=True)
     except OSError:
-        pass  # 刻意静默: BASE_DIR 不可写时不阻断启动, 由真正写入时报错
+        pass  # 刻意静默: 目录不可写时不阻断启动, 由真正写入时报错
     return path
 
 
@@ -83,6 +85,21 @@ import threading as _threading
 _状态根锁 = _threading.Lock()
 
 _便携标记文件 = "便携模式.flag"
+_安装标记文件们 = ("安装模式.flag", "installed.flag")
+
+
+def _目录可写(path: str) -> bool:
+    """探测目录是否实际可写 (用于判断 EXE 是否落于 Program Files 等只读目录)。"""
+    if not path or not os.path.isdir(path):
+        return False
+    probe = os.path.join(path, f".shijuan_write_probe_{os.getpid()}")
+    try:
+        with open(probe, "wb") as f:
+            f.write(b"1")
+        os.remove(probe)
+        return True
+    except OSError:
+        return False
 
 
 def is_portable_mode() -> bool:
@@ -93,6 +110,55 @@ def is_portable_mode() -> bool:
     """
     return bool(is_frozen()) and os.path.isfile(
         os.path.join(get_app_base_dir(), _便携标记文件))
+
+
+def is_installed_mode() -> bool:
+    """当前是否处于 Windows 安装版运行模式 (T5.1)。
+
+    触发条件 (仅打包模式生效, 源码与便携模式永为 False):
+      1. EXE 同目录存在 `安装模式.flag` 或 `installed.flag` (由 Inno Setup / WiX MSI 安装器写入);
+      2. 或无 `便携模式.flag` 且 EXE 所在目录不可写 (例如装在 C:\\Program Files\\拾卷)。
+
+    安装模式下, 可写配置/网站清单落到 `%LOCALAPPDATA%\\拾卷`, 默认抓书输出落到
+    `%USERPROFILE%\\Documents\\拾卷`, 彻底规避 Program Files 权限报错。
+    """
+    if not is_frozen():
+        return False
+    if is_portable_mode():
+        return False
+    base = get_app_base_dir()
+    if any(os.path.isfile(os.path.join(base, fn)) for fn in _安装标记文件们):
+        return True
+    if os.path.isdir(base) and not _目录可写(base):
+        return True
+    return False
+
+
+def get_distribution_mode() -> str:
+    """返回当前分发运行形态: source / portable / installed / standalone。"""
+    if not is_frozen():
+        return "source"
+    if is_portable_mode():
+        return "portable"
+    if is_installed_mode():
+        return "installed"
+    return "standalone"
+
+
+def get_config_root() -> str:
+    """用户可编辑配置文件根目录 (站点配置.json / captcha_config.json 等)。
+
+    - 安装模式: `%LOCALAPPDATA%\\拾卷\\配置` (用户可写, 升级/重装不丢)
+    - 源码/便携/绿色单文件: 仍为 BASE_DIR (保持既有契约 100% 不变)
+    """
+    if is_installed_mode():
+        cfg_dir = os.path.join(get_state_root(), "配置")
+        try:
+            os.makedirs(cfg_dir, exist_ok=True)
+        except OSError:
+            pass  # 刻意静默: 建目录失败时由实际写入阶段报错
+        return cfg_dir
+    return get_app_base_dir()
 
 
 def get_state_root() -> str:
@@ -163,7 +229,7 @@ def get_state_root() -> str:
 
 def resolve_output_dir(output_dir) -> str:
     """对调用方传入的 output_dir 做规范化。
-    相对路径一律相对于 BASE_DIR 解析，创建并返回绝对路径。
+    相对路径默认相对于 BASE_DIR (安装模式下相对于状态根) 解析，创建并返回绝对路径。
 
     容错 (2026-10-03 修): 同 get_default_output_dir —— 建目录失败不抛,
     返回路径让调用方在真正写入时自然报错 (静默返回不存在路径好过启动即崩)。
@@ -173,7 +239,8 @@ def resolve_output_dir(output_dir) -> str:
     if os.path.isabs(output_dir):
         resolved = output_dir
     else:
-        resolved = os.path.normpath(os.path.join(get_app_base_dir(), output_dir))
+        anchor = get_state_root() if is_installed_mode() else get_app_base_dir()
+        resolved = os.path.normpath(os.path.join(anchor, output_dir))
     try:
         os.makedirs(resolved, exist_ok=True)
     except OSError:
@@ -182,27 +249,35 @@ def resolve_output_dir(output_dir) -> str:
 
 
 def resolve_data_file(filename: str, copy_default_from_resource_if_missing: bool = True) -> str:
-    """**读写配置用**：返回 BASE_DIR 下的数据文件路径（用户可编辑、持久化）。
+    """**读写配置用**：返回可写配置目录下的数据文件路径（用户可编辑、持久化）。
 
-    当 BASE_DIR 下该文件不存在时：
-      1. 若 RESOURCE_DIR 下有同名文件（作为打包内置默认值），则复制一份到 BASE_DIR；
-      2. 否则直接返回 BASE_DIR 下的目标路径（由调用方决定是否生成默认内容）。
+    - 普通/源码/便携模式: 目标目录 = `BASE_DIR`
+    - 安装模式 (T5.1): 目标目录 = `%LOCALAPPDATA%\\拾卷\\配置`
+
+    当目标文件不存在时：
+      1. 若内置模板（RESOURCE_DIR / BASE_DIR / BASE_DIR/配置/）有同名文件，则复制一份到目标目录；
+      2. 否则直接返回目标路径（由调用方决定是否生成默认内容）。
     """
-    base_path = os.path.join(get_app_base_dir(), filename)
+    target_root = get_config_root()
+    base_path = os.path.join(target_root, filename)
     if os.path.exists(base_path):
         return base_path
 
     if copy_default_from_resource_if_missing:
         # --add-data 可能把配置文件放到 RESOURCE_DIR 或 RESOURCE_DIR/源码/ 下，两处都查
-        # 同时也检查 BASE_DIR/配置/ 目录（项目源码中的配置模板位置）
+        # 同时也检查 BASE_DIR 与 BASE_DIR/配置/ 目录（安装目录预设或源码模板位置）
         candidates = [
             os.path.join(get_resource_dir(), filename),
             os.path.join(get_resource_dir(), "源码", filename),
+            os.path.join(get_app_base_dir(), filename),
             os.path.join(get_app_base_dir(), "配置", filename),
         ]
         for src in candidates:
+            if os.path.abspath(src) == os.path.abspath(base_path):
+                continue
             if os.path.isfile(src):
                 try:
+                    os.makedirs(os.path.dirname(base_path), exist_ok=True)
                     shutil.copy2(src, base_path)
                     return base_path
                 except OSError:

@@ -70,7 +70,7 @@ _禁目录片段 = ('站点适配_本地', '测试样本_本地')
 # 公共基础设施域名 (构建/下载镜像, **不是**小说站点 ⇒ 允许出现)
 _基建白名单 = ('99988866.xyz',   # flet 客户端缓存镜像 (构建用, 非站点)
              'ghproxy.com', 'githubusercontent.com', 'github.com',
-             'pypi.org', 'python.org', 'pytorch.org', 'npmjs.com',
+             'pypi.org', 'python.org', 'pytorch.org', 'npmjs.com', 'npmjs.org',
              'github.io', 'rust-lang.org', 'crates.io', 'docs.rs',
              'tsinghua.edu.cn', 'aliyun.com', 'tencent.com',
              'storage.googleapis.com',   # chromedriver 官方下载 CDN (驱动用)
@@ -79,12 +79,14 @@ _基建白名单 = ('99988866.xyz',   # flet 客户端缓存镜像 (构建用, �
              'alidns.com', 'dnspod.com', 'cloudflare.com', 'cloudflareinsights.com',
              'dns.google', '114dns.com',
              'ts.net',   # Tailscale 官方域名 (*.ts.net 外网访问, 公共基础设施非站点)
-             'shields.io')           # README 徽章服务 (CI/Release/License 徽章, 非站点)
+             'shields.io',           # README 徽章服务 (CI/Release/License 徽章, 非站点)
+             'w3.org',               # W3C 标准 XML/SVG/XHTML 命名空间 (React/EPUB 标准用)
+             'wixtoolset.org')       # WiX Toolset MSI XML Schema 命名空间 (安装包定义用)
 
 # 工具链/依赖缓存目录: **不是项目内容**, 扫它们只会产出噪音
 # (rust_core_poc/.toolchain 下 1.8 万个 rust-lang 文档文件曾让门禁完全失效)
 _排除目录 = ('.toolchain', 'node_modules', '__pycache__', '.git', 'build',
-            '.venv', 'venv', 'target', '_MEI')
+            '.venv', 'venv', 'target', '_MEI', 'web_dist', '.vite')
 
 _占位域 = frozenset((
     'example.com', 'example.org', 'example.net', 'a.com', 'b.com', 'c.com',
@@ -234,7 +236,7 @@ def 扫描(目标: list, 本地词: list) -> tuple:
 
 
 # CI/默认扫描范围: 公开侧全部
-_公开范围 = ['源码', '测试', '脚本', '文档', 'CHANGELOG.md', 'README.md',
+_公开范围 = ['源码', '前端', '测试', '脚本', '文档', 'CHANGELOG.md', 'README.md',
              '.github', 'rust_core_poc', 'requirements.txt', 'requirements-lock.txt']
 
 

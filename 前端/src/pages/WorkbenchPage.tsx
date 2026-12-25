@@ -1,0 +1,542 @@
+import React, { useEffect, useRef, useState } from 'react'
+import { AnimatePresence, motion } from 'framer-motion'
+import {
+  BookOpen,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Image as ImageIcon,
+  Layers,
+  Play,
+  RotateCcw,
+  SlidersHorizontal,
+  Square,
+  Terminal,
+  Trash2,
+  AlertTriangle,
+} from 'lucide-react'
+import { apiFetch, buildAuthedUrl, TaskSnapshot } from '../api'
+import { Modal } from '../components/Modal'
+
+interface WorkbenchPageProps {
+  t: any
+  tasks: TaskSnapshot[]
+  stats: {
+    任务总数: number
+    运行中: number
+    已完成: number
+    异常或中断: number
+    书库数量: number
+  }
+  onRefresh: () => void
+  notify: (msg: string, tone?: 'ok' | 'err') => void
+}
+
+export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ t, tasks, stats, onRefresh, notify }) => {
+  const [url, setUrl] = useState('')
+  const [kind, setKind] = useState<'小说' | '漫画'>('小说')
+  const [mode, setMode] = useState<'full' | 'segmented' | 'range' | 'test'>('full')
+  const [exportEpub, setExportEpub] = useState(false)
+  const [incremental, setIncremental] = useState(false)
+  const [showAdv, setShowAdv] = useState(false)
+  const [threads, setThreads] = useState(4)
+  const [delay, setDelay] = useState(0.5)
+  const [rangeStart, setRangeStart] = useState(1)
+  const [rangeEnd, setRangeEnd] = useState(50)
+  const [submitting, setSubmitting] = useState(false)
+
+  // Live logs drawer state
+  const [logTask, setLogTask] = useState<TaskSnapshot | null>(null)
+  const [logLines, setLogLines] = useState<string[]>([])
+  const logEndRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!logTask) {
+      setLogLines([])
+      return
+    }
+    let closed = false
+    setLogLines([])
+    const es = new EventSource(buildAuthedUrl(`/api/v1/tasks/${encodeURIComponent(logTask.id)}/logs/stream`))
+    es.onmessage = (ev) => {
+      if (closed) return
+      try {
+        const snap = JSON.parse(ev.data)
+        if (snap.截断) {
+          setLogLines(snap.entries || [])
+        } else if (Array.isArray(snap.entries) && snap.entries.length) {
+          setLogLines((prev) => [...prev, ...snap.entries].slice(-600))
+        }
+      } catch {
+        // ignore parse error
+      }
+    }
+    return () => {
+      closed = true
+      es.close()
+    }
+  }, [logTask])
+
+  useEffect(() => {
+    logEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [logLines])
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault()
+    if (!url.trim()) return
+    setSubmitting(true)
+    try {
+      const payload: Record<string, any> = {
+        url: url.trim(),
+        kind,
+        mode: kind === '漫画' ? 'full' : mode,
+        export_epub: kind === '漫画' ? false : exportEpub,
+        incremental,
+        source: '桌面',
+      }
+      if (kind === '小说' && mode === 'range') {
+        payload.chapter_range = [Number(rangeStart) || 1, Math.max(Number(rangeStart) || 1, Number(rangeEnd) || 1)]
+      }
+      if (showAdv) {
+        payload.threads = Number(threads) || 4
+        payload.delay = Math.max(0, Number(delay) || 0)
+      }
+      await apiFetch('/api/v1/tasks', { method: 'POST', body: JSON.stringify(payload) })
+      setUrl('')
+      notify(`${t.workbench.startBtn} OK`, 'ok')
+      onRefresh()
+    } catch (err: any) {
+      notify(err?.message || 'Error', 'err')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function handleStop(id: string) {
+    try {
+      await apiFetch(`/api/v1/tasks/${encodeURIComponent(id)}/stop`, { method: 'POST' })
+      onRefresh()
+    } catch (err: any) {
+      notify(err?.message || 'Error', 'err')
+    }
+  }
+
+  async function handleRetry(id: string) {
+    try {
+      await apiFetch(`/api/v1/tasks/${encodeURIComponent(id)}/retry`, { method: 'POST', body: JSON.stringify({}) })
+      notify(t.common.retry, 'ok')
+      onRefresh()
+    } catch (err: any) {
+      notify(err?.message || 'Error', 'err')
+    }
+  }
+
+  async function handleDelete(id: string) {
+    try {
+      await apiFetch(`/api/v1/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      onRefresh()
+    } catch (err: any) {
+      notify(err?.message || 'Error', 'err')
+    }
+  }
+
+  const statCards = [
+    { label: t.workbench.statRunning, value: stats.运行中, color: 'var(--accent)', icon: Play },
+    { label: t.workbench.statCompleted, value: stats.已完成, color: 'var(--success)', icon: CheckCircle2 },
+    { label: t.workbench.statBooks, value: stats.书库数量, color: 'var(--info)', icon: BookOpen },
+    { label: t.workbench.statIssues, value: stats.异常或中断, color: 'var(--warning)', icon: AlertTriangle },
+  ]
+
+  function statusColor(status: string): string {
+    if (status === 'running' || status === 'pending') return 'var(--accent)'
+    if (status === 'completed') return 'var(--success)'
+    if (status === 'failed' || status === 'error') return 'var(--danger)'
+    return 'var(--warning)'
+  }
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h2 className="text-xl font-semibold tracking-tight">{t.workbench.title}</h2>
+        <p className="text-xs mt-1" style={{ color: 'var(--muted)' }}>
+          {t.workbench.subtitle}
+        </p>
+      </div>
+
+      {/* Stat Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        {statCards.map((s) => {
+          const Icon = s.icon
+          return (
+            <motion.div
+              key={s.label}
+              whileHover={{ y: -2 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 28 }}
+              className="card-surface rounded-2xl p-4 flex items-center justify-between"
+            >
+              <div>
+                <div className="text-xs" style={{ color: 'var(--muted)' }}>
+                  {s.label}
+                </div>
+                <div className="text-2xl font-bold font-mono tabular-nums mt-1">{s.value}</div>
+              </div>
+              <div
+                className="w-10 h-10 rounded-xl flex items-center justify-center"
+                style={{ background: 'var(--surface-2)', color: s.color }}
+              >
+                <Icon className="w-5 h-5" />
+              </div>
+            </motion.div>
+          )
+        })}
+      </div>
+
+      {/* Modern Input Composer */}
+      <form onSubmit={handleSubmit} className="glass-panel rounded-2xl p-4 sm:p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row gap-2.5">
+          <div
+            className="inline-flex rounded-xl p-1 shrink-0 self-start"
+            style={{ background: 'var(--surface-2)' }}
+          >
+            {(['小说', '漫画'] as const).map((k) => {
+              const active = kind === k
+              return (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => setKind(k)}
+                  className="px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-all cursor-pointer"
+                  style={{
+                    background: active ? 'var(--surface)' : 'transparent',
+                    color: active ? 'var(--fg)' : 'var(--muted)',
+                    boxShadow: active ? '0 1px 4px rgba(0,0,0,0.12)' : 'none',
+                  }}
+                >
+                  {k === '小说' ? <BookOpen className="w-3.5 h-3.5" /> : <ImageIcon className="w-3.5 h-3.5" />}
+                  {k === '小说' ? t.workbench.kindNovel : t.workbench.kindManga}
+                </button>
+              )
+            })}
+          </div>
+
+          <input
+            type="url"
+            value={url}
+            onChange={(e) => setUrl(e.target.value)}
+            placeholder={t.workbench.urlPlaceholder}
+            required
+            className="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl text-sm outline-none border transition-colors"
+            style={{
+              background: 'var(--surface)',
+              borderColor: 'var(--border-strong)',
+              color: 'var(--fg)',
+            }}
+          />
+
+          <motion.button
+            whileTap={{ scale: 0.97 }}
+            disabled={submitting || !url.trim()}
+            type="submit"
+            className="px-5 py-2.5 rounded-xl text-sm font-medium inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer disabled:opacity-50"
+            style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+          >
+            <Play className="w-4 h-4 fill-current" />
+            {submitting ? t.workbench.submitting : t.workbench.startBtn}
+          </motion.button>
+        </div>
+
+        {/* Mode & Flags */}
+        <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            {kind === '小说' &&
+              ([
+                ['full', t.workbench.modeFull],
+                ['segmented', t.workbench.modeSegmented],
+                ['range', t.workbench.modeRange],
+                ['test', t.workbench.modeTest],
+              ] as const).map(([val, label]) => (
+                <button
+                  key={val}
+                  type="button"
+                  onClick={() => setMode(val)}
+                  className="px-2.5 py-1 rounded-lg border transition-colors cursor-pointer"
+                  style={{
+                    background: mode === val ? 'var(--accent-soft)' : 'var(--surface)',
+                    borderColor: mode === val ? 'var(--accent)' : 'var(--border)',
+                    color: mode === val ? 'var(--accent)' : 'var(--muted)',
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+
+            {kind === '小说' && (
+              <label className="inline-flex items-center gap-1.5 ml-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={exportEpub}
+                  onChange={(e) => setExportEpub(e.target.checked)}
+                  className="accent-[var(--accent)]"
+                />
+                <span>{t.workbench.exportEpub}</span>
+              </label>
+            )}
+            <label className="inline-flex items-center gap-1.5 ml-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={incremental}
+                onChange={(e) => setIncremental(e.target.checked)}
+                className="accent-[var(--accent)]"
+              />
+              <span>{t.workbench.incremental}</span>
+            </label>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowAdv((v) => !v)}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg cursor-pointer"
+            style={{ background: 'var(--surface-2)', color: 'var(--muted)' }}
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            {t.workbench.advanced}
+            {showAdv ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+          </button>
+        </div>
+
+        <AnimatePresence initial={false}>
+          {(showAdv || (kind === '小说' && mode === 'range')) && (
+            <motion.div
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: 'auto' }}
+              exit={{ opacity: 0, height: 0 }}
+              className="overflow-hidden"
+            >
+              <div
+                className="pt-3 border-t grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs"
+                style={{ borderColor: 'var(--border)' }}
+              >
+                {kind === '小说' && mode === 'range' && (
+                  <>
+                    <label className="space-y-1">
+                      <span style={{ color: 'var(--muted)' }}>{t.workbench.rangeStart}</span>
+                      <input
+                        type="number"
+                        min={1}
+                        value={rangeStart}
+                        onChange={(e) => setRangeStart(Number(e.target.value))}
+                        className="w-full px-2.5 py-1.5 rounded-lg border"
+                        style={{ background: 'var(--surface)', borderColor: 'var(--border-strong)' }}
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span style={{ color: 'var(--muted)' }}>{t.workbench.rangeEnd}</span>
+                      <input
+                        type="number"
+                        min={1}
+                        value={rangeEnd}
+                        onChange={(e) => setRangeEnd(Number(e.target.value))}
+                        className="w-full px-2.5 py-1.5 rounded-lg border"
+                        style={{ background: 'var(--surface)', borderColor: 'var(--border-strong)' }}
+                      />
+                    </label>
+                  </>
+                )}
+                {showAdv && (
+                  <>
+                    <label className="space-y-1">
+                      <span style={{ color: 'var(--muted)' }}>{t.workbench.threads}</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={32}
+                        value={threads}
+                        onChange={(e) => setThreads(Number(e.target.value))}
+                        className="w-full px-2.5 py-1.5 rounded-lg border"
+                        style={{ background: 'var(--surface)', borderColor: 'var(--border-strong)' }}
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span style={{ color: 'var(--muted)' }}>{t.workbench.delay}</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={60}
+                        step={0.1}
+                        value={delay}
+                        onChange={(e) => setDelay(Number(e.target.value))}
+                        className="w-full px-2.5 py-1.5 rounded-lg border"
+                        style={{ background: 'var(--surface)', borderColor: 'var(--border-strong)' }}
+                      />
+                    </label>
+                  </>
+                )}
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </form>
+
+      {/* Task Queue */}
+      <div className="space-y-3">
+        {tasks.length === 0 ? (
+          <div className="card-surface rounded-2xl p-10 text-center space-y-2">
+            <Layers className="w-8 h-8 mx-auto opacity-40" />
+            <p className="text-sm" style={{ color: 'var(--muted)' }}>
+              {t.workbench.noTasks}
+            </p>
+          </div>
+        ) : (
+          <AnimatePresence initial={false}>
+            {tasks.map((task) => {
+              const [cur, tot] = task.进度 || [0, 0]
+              const pct = tot > 0 ? Math.min(100, Math.round((cur / tot) * 100)) : task.状态 === 'completed' ? 100 : 0
+              const running = task.状态 === 'running' || task.状态 === 'pending'
+              const col = statusColor(task.状态)
+              return (
+                <motion.div
+                  key={task.id}
+                  layout
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, scale: 0.98 }}
+                  transition={{ duration: 0.2 }}
+                  className="card-surface rounded-2xl p-4 space-y-3"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 space-y-0.5 flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span
+                          className="text-xs px-2 py-0.5 rounded-full font-medium"
+                          style={{ background: 'var(--surface-2)', color: col }}
+                        >
+                          {t.status[task.状态] || task.状态}
+                        </span>
+                        <span className="text-xs px-2 py-0.5 rounded-md" style={{ background: 'var(--surface-2)', color: 'var(--muted)' }}>
+                          {task.品类}
+                        </span>
+                        <h3 className="text-sm font-semibold truncate">{task.标题 || task.url}</h3>
+                      </div>
+                      <div className="text-xs font-mono truncate" style={{ color: 'var(--muted)' }}>
+                        {task.url}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setLogTask(task)}
+                        className="px-2.5 py-1.5 rounded-lg text-xs inline-flex items-center gap-1 cursor-pointer"
+                        style={{ background: 'var(--surface-2)', color: 'var(--fg)' }}
+                      >
+                        <Terminal className="w-3.5 h-3.5" />
+                        {t.workbench.viewLogs}
+                      </button>
+                      {running ? (
+                        <button
+                          type="button"
+                          onClick={() => handleStop(task.id)}
+                          className="px-2.5 py-1.5 rounded-lg text-xs inline-flex items-center gap-1 cursor-pointer"
+                          style={{ background: 'var(--surface-2)', color: 'var(--danger)' }}
+                        >
+                          <Square className="w-3.5 h-3.5 fill-current" />
+                          {t.common.stop}
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleRetry(task.id)}
+                            className="px-2.5 py-1.5 rounded-lg text-xs inline-flex items-center gap-1 cursor-pointer"
+                            style={{ background: 'var(--surface-2)', color: 'var(--accent)' }}
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            {t.common.retry}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDelete(task.id)}
+                            className="p-1.5 rounded-lg text-xs cursor-pointer"
+                            style={{ background: 'var(--surface-2)', color: 'var(--muted)' }}
+                            title={t.common.delete}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Animated progress bar */}
+                  <div className="space-y-1">
+                    <div className="w-full h-2 rounded-full overflow-hidden relative" style={{ background: 'var(--surface-2)' }}>
+                      <motion.div
+                        className={`h-full rounded-full relative overflow-hidden ${running ? 'progress-shimmer' : ''}`}
+                        style={{ background: col }}
+                        initial={false}
+                        animate={{ width: `${pct}%` }}
+                        transition={{ duration: 0.35, ease: 'easeOut' }}
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono" style={{ color: 'var(--muted)' }}>
+                      <span>
+                        {cur}/{tot || '?'} {t.workbench.chapters} ({pct}%)
+                        {task.增量跳过 > 0 ? ` · ${t.workbench.skipped} ${task.增量跳过}` : ''}
+                      </span>
+                      <span>
+                        {t.workbench.elapsed} {task.耗时秒}s
+                      </span>
+                    </div>
+                  </div>
+
+                  {task.错误 && (
+                    <div className="text-xs px-3 py-2 rounded-lg" style={{ background: 'var(--surface-2)', color: 'var(--danger)' }}>
+                      {task.错误}
+                    </div>
+                  )}
+                </motion.div>
+              )
+            })}
+          </AnimatePresence>
+        )}
+      </div>
+
+      {/* Live SSE Log Modal */}
+      <Modal
+        open={Boolean(logTask)}
+        onClose={() => setLogTask(null)}
+        title={t.workbench.logsTitle}
+        subtitle={logTask ? `${logTask.标题 || logTask.url} (${logTask.id})` : ''}
+        wide
+      >
+        <div
+          className="rounded-xl p-3 font-mono text-xs leading-relaxed h-[54vh] overflow-y-auto whitespace-pre-wrap"
+          style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
+        >
+          {logLines.length === 0 ? (
+            <span style={{ color: 'var(--muted)' }}>{t.common.loading}</span>
+          ) : (
+            logLines.map((ln, idx) => (
+              <div
+                key={idx}
+                style={{
+                  color:
+                    ln.includes('❌') || ln.includes('失败') || ln.includes('ERROR')
+                      ? 'var(--danger)'
+                      : ln.includes('⚠️') || ln.includes('警告')
+                        ? 'var(--warning)'
+                        : ln.includes('✅')
+                          ? 'var(--success)'
+                          : 'var(--fg)',
+                }}
+              >
+                {ln}
+              </div>
+            ))
+          )}
+          <div ref={logEndRef} />
+        </div>
+      </Modal>
+    </div>
+  )
+}

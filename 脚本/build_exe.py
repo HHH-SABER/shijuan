@@ -334,6 +334,12 @@ def main():
     _g.add_argument("--no-bump", action="store_true", help="保持当前版本号不变")
     _parser.add_argument("--skip-smoke", action="store_true",
                     help="跳过构建后的 EXE 启动冒烟测试 (默认开启: 打包成功≠能启动)")
+    _parser.add_argument("--mode", choices=["onefile", "onedir"], default="onefile",
+                    help="打包形态: onefile(默认单文件便携版) / onedir(供 Inno Setup & MSI 安装包用)")
+    _parser.add_argument("--ui", choices=["flet", "modern"], default="flet",
+                    help="界面入口: flet(默认兼容版, 含 /app 现代后端) / modern(轻量 WebView2 桌面壳)")
+    _parser.add_argument("--installed-flag", action="store_true",
+                    help="在 onedir 输出目录写入 installed.flag 标记安装模式 (默认由安装器写入)")
     _args = _parser.parse_args()
 
     _上次版本 = _读版本()
@@ -375,34 +381,38 @@ def main():
             sys.exit(1)
     log(f"[OK] PyInstaller : {pyinstaller_exe}")
 
-    # --- 2) ensure Flet client is downloaded & extracted (sandbox can't write home dirs)
-    # 缓存位置: 优先 FLET_CACHE_DIR; 默认 %LOCALAPPDATA%\拾卷\构建缓存\flet_client
-    # (2026-09-27 移出项目树: 缓存含 Flet 客户端第三方资源, 放项目内会被安全门禁
-    #  连带扫描造成误报拦截; 且工具链缓存本不入库)
-    _cache_env = os.environ.get("FLET_CACHE_DIR")
-    if _cache_env:
-        VIEW_DIR = _cache_env
-    elif os.path.isfile(os.path.join(ROOT, ".runtime", "flet_client", "flet.exe")):
-        VIEW_DIR = os.path.join(ROOT, ".runtime", "flet_client")
-    else:
-        _la = os.environ.get("LOCALAPPDATA")
-        VIEW_DIR = (os.path.join(_la, "拾卷", "构建缓存", "flet_client") if _la
-                    else os.path.join(ROOT, "_flet_client"))
-    FLET_VIEW_EXE = os.path.join(VIEW_DIR, "flet.exe")
-    if not os.path.isfile(FLET_VIEW_EXE):
-        log("[STEP] Flet client not pre-cached. Running ensure_flet_cache.py...")
-        cache_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ensure_flet_cache.py")
-        rc = subprocess.call([sys.executable, cache_script])
-        if rc != 0 or not os.path.isfile(FLET_VIEW_EXE):
-            log(f"[ERROR] Failed to provision Flet client (exit={rc}). See build_log.txt + console above.")
-            sys.exit(2)
-        log("[OK] Flet client provisioned.")
-    else:
-        log(f"[OK] Flet client pre-cached @ {VIEW_DIR}")
+    # --- 2) ensure Flet client is downloaded & extracted (仅 --ui flet 需要)
+    VIEW_DIR = ""
+    if _args.ui == "flet":
+        # 缓存位置: 优先 FLET_CACHE_DIR; 默认 %LOCALAPPDATA%\拾卷\构建缓存\flet_client
+        # (2026-09-27 移出项目树: 缓存含 Flet 客户端第三方资源, 放项目内会被安全门禁
+        #  连带扫描造成误报拦截; 且工具链缓存本不入库)
+        _cache_env = os.environ.get("FLET_CACHE_DIR")
+        if _cache_env:
+            VIEW_DIR = _cache_env
+        elif os.path.isfile(os.path.join(ROOT, ".runtime", "flet_client", "flet.exe")):
+            VIEW_DIR = os.path.join(ROOT, ".runtime", "flet_client")
+        else:
+            _la = os.environ.get("LOCALAPPDATA")
+            VIEW_DIR = (os.path.join(_la, "拾卷", "构建缓存", "flet_client") if _la
+                        else os.path.join(ROOT, "_flet_client"))
+        FLET_VIEW_EXE = os.path.join(VIEW_DIR, "flet.exe")
+        if not os.path.isfile(FLET_VIEW_EXE):
+            log("[STEP] Flet client not pre-cached. Running ensure_flet_cache.py...")
+            cache_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ensure_flet_cache.py")
+            rc = subprocess.call([sys.executable, cache_script])
+            if rc != 0 or not os.path.isfile(FLET_VIEW_EXE):
+                log(f"[ERROR] Failed to provision Flet client (exit={rc}). See build_log.txt + console above.")
+                sys.exit(2)
+            log("[OK] Flet client provisioned.")
+        else:
+            log(f"[OK] Flet client pre-cached @ {VIEW_DIR}")
 
-    # Inject FLET_VIEW_PATH so flet pack / flet_desktop never tries ~/.flet/client/
-    os.environ["FLET_VIEW_PATH"] = VIEW_DIR
-    log(f"[ENV] FLET_VIEW_PATH={VIEW_DIR}")
+        # Inject FLET_VIEW_PATH so flet pack / flet_desktop never tries ~/.flet/client/
+        os.environ["FLET_VIEW_PATH"] = VIEW_DIR
+        log(f"[ENV] FLET_VIEW_PATH={VIEW_DIR}")
+    else:
+        log("[INFO] --ui modern: 跳过 Flet 客户端二进制收集 (使用现代 Web 前端 + 桌面壳)")
 
     basic_env = {
         "FLUTTER_STORAGE_BASE_URL": "https://mirrors.tuna.tsinghua.edu.cn/flutter",
@@ -429,16 +439,16 @@ def main():
     # 旧行为: PyInstaller 跑到最后一步 os.remove(dist/xxx.exe) 才抛裸
     #   PermissionError: [WinError 5] 拒绝访问, 前面的解包/分析全白跑 (约 70s),
     #   且报错完全看不出"是程序还开着"。这里提前用"能否以写方式打开"判定并给人话提示。
-    目标exe = os.path.join(dist, "拾卷.exe")
-    if os.path.isfile(目标exe):
-        try:
-            with open(目标exe, "r+b"):
-                pass
-        except OSError as _e:
-            log("[FAIL] 拾卷.exe 正被占用 —— 多半是**程序还在运行**。"
-                "请先完全关闭它再打包 (Windows 不允许覆盖运行中的 EXE): "
-                f"{type(_e).__name__}: {_e}")
-            return 3
+    for 目标exe in (os.path.join(dist, "拾卷.exe"), os.path.join(dist, "拾卷", "拾卷.exe")):
+        if os.path.isfile(目标exe):
+            try:
+                with open(目标exe, "r+b"):
+                    pass
+            except OSError as _e:
+                log("[FAIL] 拾卷.exe 正被占用 —— 多半是**程序还在运行**。"
+                    "请先完全关闭它再打包 (Windows 不允许覆盖运行中的 EXE): "
+                    f"{type(_e).__name__}: {_e}")
+                return 3
     _dist_stash = ''   # 用户运行时数据 stash (见 保护dist用户数据/恢复dist用户数据)
     if os.path.isdir(dist) and not os.environ.get("WBC_SKIP_CLEAN"):
         _dist_stash = 保护dist用户数据(dist)
@@ -450,10 +460,12 @@ def main():
         shutil.rmtree(build_dir, ignore_errors=True)
 
     # --- 5) arguments (one list element = one argv token)
-    script_path = os.path.join(ROOT, "源码", "gui_app.py")
+    script_path = os.path.join(
+        ROOT, "源码", "desktop_shell.py" if _args.ui == "modern" else "gui_app.py"
+    )
     exe_name    = "拾卷"
-    # 关键：把 Flet client 打进 EXE（flet pack 不会自动做这件事）
-    # 同时把站点配置和验证码配置的默认模板打进去（首次运行时拷到 BASE_DIR）
+    # 关键：把 Flet client 打进 EXE（仅 --ui flet）
+    # 同时把站点配置、验证码配置与现代 Web 前端产物打进去
     flet_client_dir = VIEW_DIR   # 缓存统一取上方解析结果 (支持 FLET_CACHE_DIR 重定向)
     # 站点脱钩 (2026-10-01): 站点配置模板移至 站点适配_本地/站点配置模板.json (不入库)。
     # 本地形态 → 打包完整内置站点模板; 公开形态 (CI/他人 clone) → 打包空模板 [],
@@ -467,13 +479,14 @@ def main():
     if os.path.isfile(_托盘图标):
         add_data_list.append(f"{_托盘图标}:脚本")
         log(f"[OK] Bundling tray icon: {_托盘图标}")
-    # Flet client（必须）
-    if os.path.isdir(flet_client_dir):
-        add_data_list.append(f"{flet_client_dir}:flet_client")
-        log(f"[OK] Bundling Flet client from {flet_client_dir}")
-    else:
-        log("[ERROR] _flet_client/ not found! Run ensure_flet_cache.py first.")
-        sys.exit(3)
+    # Flet client（仅 --ui flet 必须）
+    if _args.ui == "flet":
+        if os.path.isdir(flet_client_dir):
+            add_data_list.append(f"{flet_client_dir}:flet_client")
+            log(f"[OK] Bundling Flet client from {flet_client_dir}")
+        else:
+            log("[ERROR] _flet_client/ not found! Run ensure_flet_cache.py first.")
+            sys.exit(3)
     # 站点配置默认模板 (可选; 本地形态=完整内置站点, 公开形态=空模板)
     if os.path.isfile(sites_config_src):
         add_data_list.append(f"{sites_config_src}:.")
@@ -528,6 +541,17 @@ def main():
         log("[OK] Bundling 远控/远控使用教程.md")
     else:
         log("[WARN] 文档/远控使用教程.md 不存在, EXE 内 /tutorial 将 404")
+    # Phase 4 现代 Web 前端编译产物 (源码/远控/web_dist): 无论 flet/modern 模式均打入,
+    # 保证 /app 端点开箱即用。
+    _web_dist = os.path.join(ROOT, "源码", "远控", "web_dist")
+    if os.path.isfile(os.path.join(_web_dist, "index.html")):
+        add_data_list.append(f"{_web_dist}:远控/web_dist")
+        log("[OK] Bundling 现代前端产物 远控/web_dist")
+    elif _args.ui == "modern":
+        log("[ERROR] --ui modern 需先构建现代前端: cd 前端 && npm run build")
+        sys.exit(4)
+    else:
+        log("[INFO] 源码/远控/web_dist 未构建, 跳过现代前端打包 (经典面板 / 仍可用)")
     # ddddocr 模型（WAF 图片验证码识别必需；onnx 模型不会被 PyInstaller 自动收集，
     # 缺包时 EXE 内报 模型文件不存在: common_old.onnx，识别失败导致 401 0章）
     ddddocr_dir = os.path.join(ROOT, ".venv", "Lib", "site-packages", "ddddocr")
@@ -547,27 +571,24 @@ def main():
     else:
         log("[INFO] rust_core.pyd 不存在, 跳过 (运行时间退纯 Python)")
 
-    # flet 包内纯数据文件 (material/icons.json 等): flet 0.86 的图标枚举经
-    # importlib.resources 在运行时读取 (controls/material/icons.py::_load),
-    # PyInstaller 没有 flet hook 不会自动收集纯数据 — 缺失时 GUI 启动即崩
-    # (FileNotFoundError: _MEIxxx/flet/controls/material/icons.json, v2.4.0 实测)。
-    # 全量收集 flet 包内的 .json 数据文件 (共 <600KB), 覆盖 material/cupertino 两套
-    try:
-        import flet as _flet
-        _flet_dir = os.path.dirname(_flet.__file__)
-        for _root, _dirs, _files in os.walk(_flet_dir):
-            if "__pycache__" in _root:
-                continue
-            for _fn in _files:
-                if os.path.splitext(_fn)[1].lower() != ".json":
+    # flet 包内纯数据文件 (仅 --ui flet 需要)
+    if _args.ui == "flet":
+        try:
+            import flet as _flet
+            _flet_dir = os.path.dirname(_flet.__file__)
+            for _root, _dirs, _files in os.walk(_flet_dir):
+                if "__pycache__" in _root:
                     continue
-                _full = os.path.join(_root, _fn)
-                _rel_dir = os.path.relpath(_root, _flet_dir)
-                add_data_list.append(f"{_full}:{os.path.join('flet', _rel_dir)}")
-                log(f"[OK] Bundling flet data: {_rel_dir}\\{_fn}")
-    except Exception as e:
-        log(f"[ERROR] 收集 flet 数据文件失败 (EXE 将缺图标元数据): {e}")
-        sys.exit(5)
+                for _fn in _files:
+                    if os.path.splitext(_fn)[1].lower() != ".json":
+                        continue
+                    _full = os.path.join(_root, _fn)
+                    _rel_dir = os.path.relpath(_root, _flet_dir)
+                    add_data_list.append(f"{_full}:{os.path.join('flet', _rel_dir)}")
+                    log(f"[OK] Bundling flet data: {_rel_dir}\\{_fn}")
+        except Exception as e:
+            log(f"[ERROR] 收集 flet 数据文件失败 (EXE 将缺图标元数据): {e}")
+            sys.exit(5)
     # H1: playwright 反检测引擎的 driver/ (node.exe + 驱动包, ~100MB) 是运行时
     # 动态调用的二进制资源。实测 playwright 自带 hook-playwright.sync_api 通常
     # 已收集 driver (v2.4.1 构建体积未因本条变化可证), 此处显式 add-data 兜底,
@@ -596,7 +617,7 @@ def main():
         "--noconsole",
         "--name", exe_name,
         "--distpath", os.path.join(ROOT, "dist"),
-        "--onefile",
+        "--onedir" if _args.mode == "onedir" else "--onefile",
         "--version-file", version_file,
         "--clean",
     ]
@@ -626,7 +647,16 @@ def main():
     # flet_desktop: flet.app.run() 运行时才动态 import 的纯 py 启动模块 (客户端
     # 二进制本体由 _flet_client + FLET_VIEW_PATH 提供, 见 gui_app.py 头部),
     # 静态分析收不到 → EXE 启动到 ft.run 即 ModuleNotFoundError (v2.4.0 实测)
-    for hi in ("ebooklib", "flet_desktop", "pystray"):
+    _extra_hi = ["ebooklib"]
+    if _args.ui == "flet":
+        _extra_hi.extend(["flet_desktop", "pystray"])
+    else:
+        try:
+            import webview as _wv  # noqa: F401
+            _extra_hi.append("webview")
+        except ImportError:
+            log("[INFO] 当前环境未安装 pywebview, 现代桌面壳将自动降级到 Edge/Chrome 独立窗口模式")
+    for hi in _extra_hi:
         cmd.extend(["--hidden-import", hi])
     # 内嵌远控 (GUI 内导 远控.服务): uvicorn 为惰性导入且自身动态加载子模块,
     # 必须整包收集; fastapi/pydantic 由静态分析覆盖
@@ -634,9 +664,10 @@ def main():
 
     log(f"[INFO] script = {script_path}")
     log(f"[INFO] exe    = {exe_name}")
+    log(f"[INFO] mode   = {_args.mode} (ui={_args.ui})")
     log(f"[INFO] data   = {', '.join(add_data_list)}")
     log(f"[INFO] version= {PRODUCT_VERSION} ({FILE_VERSION})")
-    log("[BUILD] PyInstaller starting (onefile + version-file). First build downloads ~100MB, expect 2-8 min...")
+    log(f"[BUILD] PyInstaller starting ({_args.mode} + version-file)...")
     log("")
 
     # --- 6) run, stream output to both console and log
@@ -688,9 +719,12 @@ def main():
             log("[CLEAN] Removed build/ (PyInstaller temp artifacts)")
         except OSError as e:
             log(f"[WARN] 清理 build/ 失败: {e}")
-    # 把 站点适配/ 插件目录 (外部适配器, 免重新打包扩展新站) 复制进便携目录
+    # 目标运行根目录: onefile 放 dist/; onedir 放 dist/拾卷/ (与 拾卷.exe 同级)
+    _runtime_dir = os.path.join(dist, exe_name) if _args.mode == "onedir" else dist
+    os.makedirs(_runtime_dir, exist_ok=True)
+    # 把 站点适配/ 插件目录 (外部适配器, 免重新打包扩展新站) 复制进便携/安装目录
     adapters_src = os.path.join(ROOT, "站点适配")
-    adapters_dst = os.path.join(dist, "站点适配")
+    adapters_dst = os.path.join(_runtime_dir, "站点适配")
     if os.path.isdir(adapters_src):
         try:
             if os.path.isdir(adapters_dst):
@@ -702,11 +736,11 @@ def main():
     else:
         log("[INFO] 站点适配/ 不存在, 跳过 (可选外部适配器目录)")
     # 站点脱钩 (2026-10-01): 真实站点资产 (适配器/站点表.json/_提取器.py) 在
-    # 站点适配_本地/, 不入库。本机打包时复制进 dist → 本机 EXE 全功能;
+    # 站点适配_本地/, 不入库。本机打包时复制进输出目录 → 本机 EXE 全功能;
     # CI/公开环境无此目录 → 自动跳过, Release 产物保持无站点 (GitHub 红线)。
     # ⚠ dist 因此是"本机交付物": 解压自用可以, 严禁直接上传公开渠道!
     local_adapter_src = os.path.join(ROOT, "站点适配_本地")
-    local_adapter_dst = os.path.join(dist, "站点适配_本地")
+    local_adapter_dst = os.path.join(_runtime_dir, "站点适配_本地")
     if os.path.isdir(local_adapter_src):
         try:
             if os.path.isdir(local_adapter_dst):
@@ -724,10 +758,18 @@ def main():
             log(f"[WARN] 复制 站点适配_本地/ 失败: {e}")
     else:
         log("[INFO] 站点适配_本地/ 不存在 (公开形态), dist 将不含内置站点")
+    if _args.installed_flag and _args.mode == "onedir":
+        try:
+            Path(os.path.join(_runtime_dir, "installed.flag")).resolve().write_text(
+                "# Shijuan installed mode marker\n", encoding="utf-8"
+            )
+            log(f"[OK] 写入安装模式标记 → {_runtime_dir}\\installed.flag")
+        except OSError as e:
+            log(f"[WARN] 写入 installed.flag 失败: {e}")
     # dist 重建完成 → 把清理前暂存的用户运行时数据放回 (R4: 抓取结果/配置不再丢)
     恢复dist用户数据(dist, _dist_stash)
     # 预置空「网站清单.txt」: 用户拿到 EXE 解压后即可见, 抓取时自动追加 (仅表头, 无隐私)
-    写网站清单模板(dist)
+    写网站清单模板(_runtime_dir)
     # PyInstaller 可能 --onefile 或 onedir, 两处都查一下，把真实产物挑出来给用户看
     onedir_exe = os.path.join(dist, exe_name, f"{exe_name}.exe")
     onefile_exe = os.path.join(dist, f"{exe_name}.exe")

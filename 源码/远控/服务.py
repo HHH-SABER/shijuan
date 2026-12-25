@@ -32,7 +32,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse, HTMLResponse
 
 from _path_utils import get_default_output_dir, get_state_root
@@ -52,10 +52,48 @@ app = FastAPI(title="拾卷远控", docs_url=None, redoc_url=None, openapi_url=N
 from .安全中间件 import 安装 as _安装安全中间件  # noqa: E402
 _安装安全中间件(app)
 
-# 浏览器插件协作接口 (P1 凭据中继, 2026-10-20): /api/v1/ext/*
+# 浏览器插件协作接口 (P1 凭据中继 + Phase 3 DOM 推送, 2026-10-20 / 12-25): /api/v1/ext/*
 # 独立 router 模块 (按功能组织); 自带 token+仅本机+白名单三重护栏。
 from .插件接口 import router as _插件路由  # noqa: E402
 app.include_router(_插件路由)
+
+# 桌面级管理路由与事件总线 (Phase 3 · T3.1/T3.2): /api/v1/admin/*
+from .事件总线 import 总线 as _事件总线  # noqa: E402
+from .管理路由 import router as _管理路由  # noqa: E402
+app.include_router(_管理路由)
+
+
+def _现代前端构建目录() -> Optional[Path]:
+    """定位编译好的现代 Web 前端 dist 目录 (存在时供 /app 与桌面壳托管)。"""
+    from _path_utils import get_app_base_dir, get_resource_dir
+    候选 = (
+        Path(__file__).with_name("web_dist"),
+        Path(get_resource_dir()) / "远控" / "web_dist",
+        Path(get_app_base_dir()) / "前端" / "dist",
+        Path(__file__).resolve().parents[2] / "前端" / "dist",
+    )
+    for d in 候选:
+        if (d / "index.html").is_file():
+            return d
+    return None
+
+
+@app.get("/assets/{asset_path:path}")
+def 现代前端静态资源(asset_path: str):
+    """动态托管现代前端构建产物 assets/* (避免导入期目录尚未构建导致 404)。"""
+    dist = _现代前端构建目录()
+    if dist is None:
+        raise HTTPException(status_code=404, detail="前端资源未构建")
+    assets_root = (dist / "assets").resolve()
+    if not assets_root.is_dir():
+        raise HTTPException(status_code=404, detail="静态资源目录缺失")
+    target = (assets_root / asset_path).resolve()
+    if not target.is_relative_to(assets_root) or not target.is_file():
+        raise HTTPException(status_code=404, detail="资源不存在")
+    return FileResponse(
+        str(target),
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
 
 _面板路径 = Path(__file__).with_name("面板.html")
 
@@ -189,20 +227,23 @@ def 注入任务管理器(mgr) -> None:
 
 _server = None          # 内嵌 uvicorn.Server 实例 (供开关优雅停机)
 _server_thread = None
+_active_host: str = ""
+_active_port: int = 0
 
 
-def 后台启动(host: str = None, port: int = None):
-    """守护线程内启动 uvicorn (GUI 内嵌远控); 禁用/已在运行返回 None。
+def 后台启动(host: str = None, port: int = None, force: bool = False):
+    """守护线程内启动 uvicorn (GUI / 现代桌面壳内嵌); 禁用且非强制或已在运行返回 None。
 
+    - force=True: 供本地桌面壳使用, 即使局域网远控开关关闭也可在本机回环拉起服务
     - 持有 Server 实例: 停止后台() 经 should_exit 优雅停机 (端口释放)
     - loop/http 显式纯 Python 实现, 防冻结环境缺 C 扩展
     - 端口被占等失败: 线程内捕获并记日志, 不影响桌面客户端
     """
-    global _server, _server_thread
+    global _server, _server_thread, _active_host, _active_port
     import threading as _t
     import uvicorn
     cfg = 取配置()
-    if not cfg.get("启用", True):
+    if not force and not cfg.get("启用", True):
         return None
     if 运行中():
         return None
@@ -217,6 +258,8 @@ def 后台启动(host: str = None, port: int = None):
         _日志留痕(f"内嵌远控配置失败: {type(e).__name__}: {e}")
         _server = None
         return None
+    _active_host = _host
+    _active_port = _port
     _server_thread = _t.Thread(target=_server.run, name="远控服务", daemon=True)
     _server_thread.start()
     # 启动留痕: 主入口 + 多网卡时的全部局域网入口 (2026-10-03 八项需求#7)
@@ -225,6 +268,13 @@ def 后台启动(host: str = None, port: int = None):
     _日志留痕(f"远控服务已启动: {展示地址()}"
               + (f"; 局域网其他入口: {_其它}" if _其它 else ""))
     return _server_thread
+
+
+def 当前运行端点() -> tuple:
+    """返回当前内嵌服务实际监听的 (host, port); 未运行时返回 ('', 0)。"""
+    if not 运行中():
+        return ("", 0)
+    return (_active_host, _active_port)
 
 
 def 停止后台() -> None:
@@ -544,8 +594,23 @@ def 教程(k: Optional[str] = None,
     return HTMLResponse(_教程页模板.replace('{body}', _md转html(md)))
 
 
+@app.get("/app")
+def 现代前端入口():
+    """Phase 4 现代 React 桌面/Web SPA 入口 (未构建时返回友好提示)。"""
+    dist = _现代前端构建目录()
+    if dist is not None and (dist / "index.html").is_file():
+        return FileResponse(dist / "index.html", media_type="text/html")
+    return HTMLResponse(
+        "<!doctype html><html><body style='font-family:sans-serif;padding:24px;'>"
+        "<h2>拾卷现代前端尚未构建</h2>"
+        "<p>请先在 <code>前端/</code> 执行 <code>npm run build</code>，或访问 <a href='/'>经典面板</a>。</p>"
+        "</body></html>",
+        status_code=503,
+    )
+
+
 @app.post("/api/v1/tasks")
-def 创建任务(body: dict, k: Optional[str] = None,
+def 创建任务(body: dict, request: Request, k: Optional[str] = None,
             authorization: Optional[str] = Header(default=None)):
     _要求鉴权(k, authorization)
     raw_url = (body or {}).get("url", "")
@@ -615,6 +680,29 @@ def 创建任务(body: dict, k: Optional[str] = None,
         唯一标题 = bool(body["unique_title"])
     else:
         唯一标题 = not 增量
+
+    # Phase 3 桌面级可选参数透传 (缺省全不传, 保持老调用 100% 兼容)
+    extra_kw = {}
+    if "threads" in body and body["threads"] is not None:
+        if type(body["threads"]) is not int or not (1 <= body["threads"] <= 32):
+            raise HTTPException(status_code=400, detail="threads 须为 1~32 的整数")
+        extra_kw["threads"] = body["threads"]
+    if "delay" in body and body["delay"] is not None:
+        try:
+            dval = float(body["delay"])
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="delay 须为非负数字")
+        if dval < 0 or dval > 60:
+            raise HTTPException(status_code=400, detail="delay 范围须在 0~60 秒")
+        extra_kw["delay"] = dval
+    if "output_dir" in body and body["output_dir"]:
+        客户端 = str(getattr(getattr(request, "client", None), "host", "") or "")
+        if 客户端 not in ("127.0.0.1", "::1", "testclient", "localhost"):
+            raise HTTPException(status_code=403, detail="仅本机允许自定义 output_dir")
+        if not isinstance(body["output_dir"], str):
+            raise HTTPException(status_code=400, detail="output_dir 须为字符串")
+        extra_kw["output_dir"] = body["output_dir"].strip()
+
     try:
         task_id = _任务管理器().create_task(
             url=url,
@@ -628,15 +716,20 @@ def 创建任务(body: dict, k: Optional[str] = None,
             unique_title=(True if 品类 == "漫画" else 唯一标题),
             incremental=增量,
             品类=品类, 品类参数=品类参数,
+            **extra_kw,
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"任务创建失败: {e}")
+    来源标 = str((body or {}).get("source", "手机") or "手机").strip()
+    if 来源标 not in ("手机", "桌面", "插件"):
+        来源标 = "手机"
     try:   # 标记来源: 远控页在桌面端按此过滤展示"手机端记录"
         t = _任务管理器().get_task(task_id)
         if t is not None:
-            t.来源 = "手机"
+            t.来源 = 来源标
     except Exception as _e:
         _dbg("远控服务", f'裸 except 吞异常: {type(_e).__name__}: {_e}')
+    _事件总线.发布("task_created", {"task_id": task_id, "url": url, "品类": 品类})
     return {"task_id": task_id}
 
 
@@ -681,16 +774,46 @@ def 停止任务(task_id: str, k: Optional[str] = None,
         raise HTTPException(
             status_code=409,
             detail=f"任务已处于终态({task.status}), 不能停止")
+    _事件总线.发布("task_stopped", {"task_id": task_id})
     return {"ok": True}
 
 
-@app.delete("/api/v1/tasks/{task_id}")
-def 删除展示任务(task_id: str, k: Optional[str] = None,
-                authorization: Optional[str] = Header(default=None)):
-    """移除任务展示项 (仅非运行态; 不删除输出文件与检查点)"""
+@app.post("/api/v1/tasks/{task_id}/retry")
+def 重试任务(task_id: str, body: Optional[dict] = None,
+         k: Optional[str] = None,
+         authorization: Optional[str] = Header(default=None)):
+    """对非运行态任务一键发起断点续传重试。"""
     _要求鉴权(k, authorization)
-    if not _删除展示任务(task_id):
+    mgr = _任务管理器()
+    task = mgr.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if task.status in ("running", "pending"):
+        raise HTTPException(status_code=409, detail="任务正在运行中，不能重试")
+    payload = body if isinstance(body, dict) else {}
+    品类 = getattr(task, "品类", "小说")
+    new_id = mgr.create_task(
+        url=task.url,
+        mode=str(payload.get("mode", "full") or "full"),
+        resume=True,
+        export_epub=bool(payload.get("export_epub", False)) if 品类 != "漫画" else False,
+        unique_title=False if 品类 != "漫画" else True,
+        incremental=bool(payload.get("incremental", False)),
+        品类=品类,
+    )
+    _事件总线.发布("task_retried", {"old_task_id": task_id, "task_id": new_id})
+    return {"ok": True, "task_id": new_id}
+
+
+@app.delete("/api/v1/tasks/{task_id}")
+def 删除展示任务(task_id: str, delete_file: bool = False,
+                k: Optional[str] = None,
+                authorization: Optional[str] = Header(default=None)):
+    """移除任务展示项 (仅非运行态; 默认不删文件, 显式 delete_file=true 时联动删文件)"""
+    _要求鉴权(k, authorization)
+    if not _删除展示任务(task_id, delete_file=delete_file):
         raise HTTPException(status_code=404, detail="任务不存在或仍在运行")
+    _事件总线.发布("task_deleted", {"task_id": task_id})
     return {"ok": True}
 
 
@@ -724,6 +847,7 @@ async def 任务日志流(task_id: str, after: int = 0, epoch: Optional[str] = N
     async def _流():
         pos = max(0, after)
         current_epoch = epoch
+        last_keepalive = time.monotonic()
         try:
             for _ in range(6000):     # 最长 ~1h, 防僵尸流
                 from gui_components.task_manager import snapshot_task_logs
@@ -736,10 +860,12 @@ async def 任务日志流(task_id: str, after: int = 0, epoch: Optional[str] = N
                 if snapshot["entries"] or snapshot["截断"]:
                     payload = json.dumps(snapshot, ensure_ascii=False)
                     pos = total
+                    last_keepalive = time.monotonic()
                     yield f"data: {payload}\n\n"
-                else:
+                elif time.monotonic() - last_keepalive >= 15.0:
+                    last_keepalive = time.monotonic()
                     yield ": keepalive\n\n"
-                await asyncio.sleep(0.6)
+                await asyncio.sleep(0.5)
         except asyncio.CancelledError:   # 客户端断开
             return
 
@@ -939,14 +1065,14 @@ def _恢复中断任务():
             mgr.tasks[tid] = t
 
 
-def _删除展示任务(task_id: str) -> bool:
-    """移除任务展示项 (仅非运行态; 不动输出文件与检查点)"""
+def _删除展示任务(task_id: str, delete_file: bool = False) -> bool:
+    """移除任务展示项 (仅非运行态; 默认不动输出文件与检查点)"""
     mgr = _任务管理器()
     with mgr._lock:
         t = mgr.tasks.get(task_id)
         if t is None or t.status in ("running", "pending") or (t.thread is not None and t.thread.is_alive()):
             return False
-    return mgr.delete_task(task_id, delete_file=False)
+    return mgr.delete_task(task_id, delete_file=bool(delete_file))
 
 
 # ---------------------------------------------------------------- 阅读

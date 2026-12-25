@@ -42,6 +42,20 @@ jobs:
           python-version: '3.14'
           cache: 'pip'
 
+      - name: Setup Node.js (for modern Web UI)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: '前端/package-lock.json'
+
+      - name: Build Modern Web UI (源码/远控/web_dist)
+        shell: bash
+        run: |
+          if [ -f "前端/package.json" ]; then
+            (cd 前端 && npm ci && npm run build)
+          fi
+
       # build_exe.py 依赖 .venv/ 路径 (找 pyinstaller 与 ddddocr 模型目录),
       # 因此 CI 必须建虚拟环境, 不能直接用系统 python
       # -c requirements-lock.txt: 钉精确版本, 防上游跳版本致发布不可复现
@@ -107,42 +121,65 @@ jobs:
           }
           Get-ChildItem dist
 
-      - name: Compute SHA256 & package adapters
+      - name: Compute SHA256 & stage portable artifacts
         run: |
           # GitHub 会把含中文的资产名重命名成 default.*, 故统一改用 ASCII 文件名再上传
           $ver = "${{ steps.ver.outputs.VER }}"
-          $exe = "dist\novel-crawler-v$ver.exe"
-          $shaFile = "dist\novel-crawler-v$ver.exe.sha256"
-          $adp = "dist\site-adapters-v$ver.zip"
+          New-Item -ItemType Directory -Path 'release_artifacts' -Force | Out-Null
+          $exe = "release_artifacts\novel-crawler-v$ver.exe"
+          $shaFile = "release_artifacts\novel-crawler-v$ver.exe.sha256"
+          $adp = "release_artifacts\site-adapters-v$ver.zip"
           Move-Item -Path 'dist\拾卷.exe' -Destination $exe -Force
           $sha = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
-          "$sha  $exe" | Set-Content -Path $shaFile -Encoding ascii
+          "$sha  novel-crawler-v$ver.exe" | Set-Content -Path $shaFile -Encoding ascii
           # 站点适配/ 存在时才打包 (仓库未收录时跳过, 不影响 EXE 主产物)
           if (Test-Path '站点适配') {
             Compress-Archive -Path '站点适配' -DestinationPath $adp -Force
           } else {
             Write-Host "[WARN] 站点适配/ 未入库, 跳过 zip (适配器不影响 EXE 主产物)"
           }
-          Get-ChildItem dist
+          Get-ChildItem release_artifacts
+
+      - name: Build Windows Installers (Inno Setup + WiX MSI)
+        env:
+          PYTHONUTF8: '1'
+        run: |
+          $ver = "${{ steps.ver.outputs.VER }}"
+          # 1) 构建 PyInstaller --mode onedir 产物供两种安装包共用
+          .venv\Scripts\python.exe 脚本\build_exe.py --mode onedir --version=$ver --skip-smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 2) 安装 WiX Toolset v5 CLI (windows-latest 已自带 Inno Setup 6)
+          dotnet tool install --global wix --version 5.* 2>&1 | Out-Host
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          # 3) 编译 Inno Setup 双语安装包 + WiX MSI 安装包并生成 SHA256
+          .venv\Scripts\python.exe 脚本\build_installer.py --target all --version $ver --source-dir "dist\拾卷" --output-dir "release_artifacts"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem release_artifacts
 
       - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/novel-crawler-v${{ steps.ver.outputs.VER }}.exe
-            dist/novel-crawler-v${{ steps.ver.outputs.VER }}.exe.sha256
-            dist/site-adapters-v${{ steps.ver.outputs.VER }}.zip
+            release_artifacts/novel-crawler-v${{ steps.ver.outputs.VER }}.exe
+            release_artifacts/novel-crawler-v${{ steps.ver.outputs.VER }}.exe.sha256
+            release_artifacts/shijuan-v${{ steps.ver.outputs.VER }}-x64-setup.exe
+            release_artifacts/shijuan-v${{ steps.ver.outputs.VER }}-x64-setup.exe.sha256
+            release_artifacts/shijuan-v${{ steps.ver.outputs.VER }}-x64.msi
+            release_artifacts/shijuan-v${{ steps.ver.outputs.VER }}-x64.msi.sha256
+            release_artifacts/site-adapters-v${{ steps.ver.outputs.VER }}.zip
           name: 拾卷 v${{ steps.ver.outputs.VER }}
           body: |
             ## 拾卷 v${{ steps.ver.outputs.VER }}
 
-            - **EXE** (onefile 单文件便携版): `novel-crawler-v${{ steps.ver.outputs.VER }}.exe`
-            - **SHA256**: `novel-crawler-v${{ steps.ver.outputs.VER }}.exe.sha256` (用于校验下载完整性)
-            - **站点适配器**: `site-adapters-v${{ steps.ver.outputs.VER }}.zip` (免重新打包扩展新站, 解压到 EXE 同目录)
+            - **安装版 (推荐 · Inno Setup 双语向导)**: `shijuan-v${{ steps.ver.outputs.VER }}-x64-setup.exe`（支持免管理员安装、冷启动更快、自动分离程序与个人数据）
+            - **MSI 安装包 (企业/静默部署 · 低误报)**: `shijuan-v${{ steps.ver.outputs.VER }}-x64.msi`（支持 `msiexec /i ... /qn` 无感安装与覆盖升级）
+            - **便携单文件版 (EXE)**: `novel-crawler-v${{ steps.ver.outputs.VER }}.exe`（解压即用，旁放 `便携模式.flag` 可全数据随 U 盘走）
+            - **SHA256 校验文件**: 各安装包均附 `.sha256`
+            - **站点适配器**: `site-adapters-v${{ steps.ver.outputs.VER }}.zip` (免重新打包扩展新站)
 
             ### 使用说明
-            - 双击 `novel-crawler-v${{ steps.ver.outputs.VER }}.exe` 启动 GUI; 首次运行会在 EXE 同目录生成 `站点配置.json`、`抓取结果/` 等
-            - 目标机需安装 Chrome (Selenium 反爬兜底) 与 ddddocr 可选识别模型
-            - 扩展新站: 把适配器 .py 放入 EXE 同目录 `站点适配/` 即可 (详见 文档/SITE_ADAPTER.md)
+            - 安装版默认将书籍保存到 `文档\拾卷`、配置保存到 `%LOCALAPPDATA%\拾卷`，卸载或覆盖升级不会删除你的书籍与配置
+            - 便携版双击 `novel-crawler-v${{ steps.ver.outputs.VER }}.exe` 即可运行，数据默认生成在 EXE 同目录
+            - 扩展新站: 把适配器 .py 放入 `站点适配/` 即可 (详见 文档/SITE_ADAPTER.md)
 
             > 仅供个人学习与研究使用, 请遵守相关法律法规及目标网站服务条款。

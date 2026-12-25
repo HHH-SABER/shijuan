@@ -27,12 +27,15 @@
 - `NC_EXT_COOKIES`   域 COOKIE 库路径
 - `NC_EXT_WHITELIST` 白名单路径
 """
+from collections import OrderedDict
 import hmac
 import json
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Header, HTTPException, Request
 
@@ -45,6 +48,34 @@ router = APIRouter(prefix='/api/v1/ext', tags=['extension'])
 _环境_库 = 'NC_EXT_COOKIES'
 _环境_白名单 = 'NC_EXT_WHITELIST'
 _锁 = threading.RLock()
+
+# Phase 3 (T3.3): 浏览器伴侣扩展 DOM 接收暂存池 (LRU 上限 200 页, 单页限 8MB, TTL 1 小时)
+_DOM_最大条数 = 200
+_DOM_单页字节上限 = 8 * 1024 * 1024
+_DOM_有效期秒 = 3600
+_DOM缓存: 'OrderedDict[str, dict]' = OrderedDict()
+
+
+def 取缓存DOM(url: str) -> Optional[dict]:
+    """读取浏览器扩展最近推送的已渲染 DOM (供爬虫高反爬降维消费)。"""
+    key = (url or '').strip()
+    if not key:
+        return None
+    now = time.time()
+    with _锁:
+        item = _DOM缓存.get(key)
+        if item is None:
+            return None
+        if now - item.get('ts', 0) > _DOM_有效期秒:
+            _DOM缓存.pop(key, None)
+            return None
+        _DOM缓存.move_to_end(key)
+        return dict(item)
+
+
+def 清空DOM缓存() -> None:
+    with _锁:
+        _DOM缓存.clear()
 
 
 def _基目录() -> str:
@@ -236,3 +267,114 @@ def ext_push_cookies(request: Request, payload: dict, k: Optional[str] = None,
         _原子写(库路径(), json.dumps(库, ensure_ascii=False, indent=1))
     _log.info(f'[凭据中继] {域名} ← {len(串.split("; "))} 条 Cookie (来源: 浏览器插件)')
     return {'ok': True, 'domain': 域名, 'count': len(串.split('; '))}
+
+
+@router.post('/dom')
+def ext_push_dom(request: Request, payload: dict, k: Optional[str] = None,
+                 authorization: Optional[str] = Header(default=None)):
+    """Phase 3 (T3.3): 接收浏览器扩展推送的已过盾/已渲染页面 DOM。
+
+    请求体: {'url': 'https://...', 'html': '<html>...', 'kind': 'chapter'|'catalog', 'title'?: '...'}
+    安全护栏: token + 仅本机 + 域名白名单 + SSRF 公网 URL 校验 + 8MB 上限。
+    """
+    _要求token(k, authorization)
+    _记心跳(request)
+    _要求本机(request)
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail='请求体必须是 JSON 对象')
+    url = str(payload.get('url', '') or '').strip()
+    html_str = payload.get('html', '')
+    kind = str(payload.get('kind', 'chapter') or 'chapter').strip().lower()
+    if kind not in ('chapter', 'catalog'):
+        raise HTTPException(status_code=400, detail='kind 仅支持 chapter / catalog')
+    if not url or not isinstance(html_str, str) or not html_str.strip():
+        raise HTTPException(status_code=400, detail='缺少 url 或 html')
+    if len(html_str.encode('utf-8', errors='ignore')) > _DOM_单页字节上限:
+        raise HTTPException(status_code=413, detail='HTML 体积超过 8MB 上限')
+    try:
+        from sites_config import validate_public_url
+        validate_public_url(url)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=f'URL 校验失败: {e}')
+    except Exception as e:
+        _log.debug(f'SSRF 校验模块加载异常: {type(e).__name__}: {e}')
+
+    域名 = _规范化域(urlparse(url).hostname or '')
+    if not 域名 or not _在白名单(域名):
+        raise HTTPException(status_code=403,
+                            detail=f'域名 {域名} 不在插件白名单内 (先在插件里加入白名单)')
+
+    抽取元 = {}
+    预览 = ''
+    if kind == 'chapter':
+        try:
+            from 正文抽取 import 智能抽取正文
+            正文, 元 = 智能抽取正文(html_str, 语种='auto')
+            抽取元 = {
+                '语种': 元.get('语种', 'zh'),
+                '段落数': 元.get('段落数', 0),
+                '有效字数': 元.get('有效字数', 0),
+                '已删隐藏节点数': 元.get('已删隐藏节点数', 0),
+                '容器描述': 元.get('容器描述', ''),
+            }
+            预览 = 正文[:300]
+        except Exception as e:
+            _log.debug(f'扩展 DOM 正文预览抽取失败: {type(e).__name__}: {e}')
+
+    记录 = {
+        'url': url,
+        'domain': 域名,
+        'kind': kind,
+        'title': str(payload.get('title', '') or '').strip(),
+        'html': html_str,
+        'size': len(html_str),
+        'ts': time.time(),
+        'extract_meta': 抽取元,
+        'preview': 预览,
+    }
+    with _锁:
+        _DOM缓存[url] = 记录
+        _DOM缓存.move_to_end(url)
+        while len(_DOM缓存) > _DOM_最大条数:
+            _DOM缓存.popitem(last=False)
+
+    try:
+        from .事件总线 import 总线 as _事件总线
+        _事件总线.发布('ext_dom_received', {
+            'url': url, 'domain': 域名, 'kind': kind,
+            'title': 记录['title'], 'extract_meta': 抽取元,
+        })
+    except Exception as e:
+        _log.debug(f'扩展 DOM 事件广播失败: {type(e).__name__}: {e}')
+
+    _log.info(f'[DOM中继] {域名} ← {kind} ({len(html_str)} chars, 预览={len(预览)} chars)')
+    return {'ok': True, 'domain': 域名, 'kind': kind, 'extract_meta': 抽取元, 'preview': 预览}
+
+
+@router.get('/dom/recent')
+def ext_recent_dom(request: Request, limit: int = 20, k: Optional[str] = None,
+                   authorization: Optional[str] = Header(default=None)):
+    """查看最近通过浏览器扩展推入的 DOM 列表 (不含原始大 HTML)。"""
+    _要求token(k, authorization)
+    _记心跳(request)
+    _要求本机(request)
+    limit = max(1, min(100, int(limit or 20)))
+    now = time.time()
+    with _锁:
+        条目 = []
+        for url, item in reversed(list(_DOM缓存.items())):
+            if now - item.get('ts', 0) > _DOM_有效期秒:
+                continue
+            条目.append({
+                'url': url,
+                'domain': item['domain'],
+                'kind': item['kind'],
+                'title': item['title'],
+                'size': item['size'],
+                'ts': item['ts'],
+                'extract_meta': item['extract_meta'],
+                'preview': item['preview'],
+            })
+            if len(条目) >= limit:
+                break
+    return {'条目': 条目, '总数': len(条目)}

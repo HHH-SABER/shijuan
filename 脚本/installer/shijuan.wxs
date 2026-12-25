@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  拾卷 (Shijuan) WiX Toolset v5 MSI 安装包定义 (Phase 5 · T5.4)
+  支持企业/静默部署 (msiexec /i shijuan-vX.Y.Z-x64.msi /qn) 与无痕大版本覆盖升级。
+
+  构建命令示例:
+    wix build -arch x64 -d Version=2.8.0 -d SourceDir=..\..\dist\拾卷 -o ..\..\dist\installers\shijuan-v2.8.0-x64.msi shijuan.wxs
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="Shijuan"
+      Manufacturer="Shijuan Project"
+      Version="$(var.Version)"
+      UpgradeCode="7B2E9A41-5C83-4F1D-A6E0-3D9C1F482B19"
+      Scope="perMachine"
+      Language="1033"
+      Codepage="65001"
+      Compressed="yes"
+      InstallerVersion="500">
+
+    <SummaryInformation
+        Description="Shijuan Multi-Site Novel and Manga Archiver Installer"
+        Keywords="Shijuan,Ebook,EPUB,Installer" />
+
+    <MajorUpgrade
+        DowngradeErrorMessage="A newer version of Shijuan is already installed."
+        AllowSameVersionUpgrades="yes" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="ShijuanAppIcon" SourceFile="..\图标.ico" />
+    <Property Id="ARPPRODUCTICON" Value="ShijuanAppIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/HHH-SABER/shijuan" />
+    <Property Id="ARPNOMODIFY" Value="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Shijuan" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Shijuan" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <!-- 程序本体: 递归收录 PyInstaller onedir 产物 -->
+    <ComponentGroup Id="ShijuanPayload" Directory="INSTALLFOLDER">
+      <Files Include="$(var.SourceDir)\**">
+        <Exclude Files="$(var.SourceDir)\便携模式.flag" />
+        <Exclude Files="$(var.SourceDir)\installed.flag" />
+        <Exclude Files="$(var.SourceDir)\安装模式.flag" />
+      </Files>
+    </ComponentGroup>
+
+    <!-- 安装模式标记: 触发 _path_utils.is_installed_mode() -->
+    <Component Id="InstalledModeMarker" Directory="INSTALLFOLDER" Guid="C8A2E6F3-41D7-49C2-9E15-2A6B8D4F109C">
+      <File Id="InstalledFlagFile" Source="installed.flag" Name="installed.flag" KeyPath="yes" />
+    </Component>
+
+    <!-- 开始菜单快捷方式 -->
+    <Component Id="StartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="A3D94F1C-8B20-4C6E-B5F4-91D3C6A7E208">
+      <Shortcut
+          Id="ShijuanStartMenuShortcut"
+          Name="Shijuan"
+          Description="Launch Shijuan"
+          Target="[INSTALLFOLDER]拾卷.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="ShijuanAppIcon" />
+      <RemoveFolder Id="CleanApplicationProgramsFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+      <RegistryValue
+          Root="HKCU"
+          Key="Software\Shijuan"
+          Name="StartMenuShortcutInstalled"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+    </Component>
+
+    <!-- 桌面快捷方式 -->
+    <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="5E71C3B9-2F64-4A18-8D32-6C9F0B14E872">
+      <Shortcut
+          Id="ShijuanDesktopShortcut"
+          Name="Shijuan"
+          Description="Launch Shijuan"
+          Target="[INSTALLFOLDER]拾卷.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="ShijuanAppIcon" />
+      <RegistryValue
+          Root="HKCU"
+          Key="Software\Shijuan"
+          Name="DesktopShortcutInstalled"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+    </Component>
+
+    <Feature Id="MainFeature" Title="Shijuan" Level="1">
+      <ComponentGroupRef Id="ShijuanPayload" />
+      <ComponentRef Id="InstalledModeMarker" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
+    </Feature>
+  </Package>
+</Wix>
