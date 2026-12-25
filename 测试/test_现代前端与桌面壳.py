@@ -53,6 +53,16 @@ class Test现代前端静态托管(unittest.TestCase):
 class Test桌面壳逻辑(unittest.TestCase):
     """离线验证端口挑选、入口 URL 构造、DesktopApi 与双容器启动/降级流程。"""
 
+    def test_启动现代界面bat必须纯ASCII且CRLF换行(self):
+        """Windows cmd.exe 对 LF 换行与 UTF-8 中文偏移敏感, 必须锁死纯 ASCII + CRLF。"""
+        bat = _ROOT / "启动现代界面.bat"
+        raw = bat.read_bytes()
+        # 纯 7-bit ASCII
+        raw.decode("ascii")
+        self.assertIn(b"\r\n", raw, "启动现代界面.bat 必须使用 CRLF 换行")
+        # 去掉合法 CRLF 后不应残留孤立 LF
+        self.assertNotIn(b"\n", raw.replace(b"\r\n", b""), "启动现代界面.bat 存在裸 LF 换行")
+
     def test_构造入口地址编码token(self):
         url = desktop_shell.构造入口地址(8760, "abc+123/=", use_modern=True)
         self.assertTrue(url.startswith("http://127.0.0.1:8760/app?k="))
