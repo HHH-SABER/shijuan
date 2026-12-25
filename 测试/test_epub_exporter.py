@@ -246,5 +246,225 @@ class Test导出单篇(unittest.TestCase):
             ex.导出单篇(p)
 
 
+class Test检测书籍语种(unittest.TestCase):
+    """_检测书籍语种: 显式参数规范化 / auto 检测 / ImportError 占比回退"""
+
+    def test_显式语种规范化(self):
+        self.assertEqual(ex._检测书籍语种('Title', [], 'en'), 'en')
+        self.assertEqual(ex._检测书籍语种('Title', [], 'en-US'), 'en')
+        self.assertEqual(ex._检测书籍语种('书名', [], 'zh-CN'), 'zh-CN')
+        self.assertEqual(ex._检测书籍语种('Title', [], 'fr'), 'fr')
+
+    def test_auto中英文判定(self):
+        zh_chaps = [('第一章 风起', '夜色笼罩着古老的山城，灯火在雨中明灭不定，行人匆匆穿过长街。')]
+        en_chaps = [('Chapter 1: Harbor', 'The lantern swayed gently in the cold night wind above the quiet harbor.')]
+        self.assertEqual(ex._检测书籍语种('山城旧事', zh_chaps, 'auto'), 'zh-CN')
+        self.assertEqual(ex._检测书籍语种('The Quiet Harbor', en_chaps, 'auto'), 'en')
+
+    def test_ImportError回退按字符占比(self):
+        with mock.patch.dict(sys.modules, {'正文抽取': None}):
+            self.assertEqual(
+                ex._检测书籍语种('Lantern Harbor',
+                                 [('Chapter 1', 'A long English sentence with many words inside.')],
+                                 'auto'),
+                'en')
+            self.assertEqual(
+                ex._检测书籍语种('测试书名', [('第一章', '中文正文内容测试，灯火与街道。')], 'auto'),
+                'zh-CN')
+
+
+class Test英文分卷识别(unittest.TestCase):
+    """英文 Volume/Book/Part/Act/Arc/Side Stories 分卷识别, 不误判 Chapter"""
+
+    def test_英文独立卷标与中文卷标兼容(self):
+        for title in ('Volume 1: Awakening', 'Vol. 2', 'Book II - The Crossing',
+                      'Part III', 'Act IV: Dusk', 'Arc V', 'Side Stories'):
+            self.assertTrue(ex._是独立卷标(title), f'应识别为独立卷标: {title}')
+        for title in ('Chapter 1', 'Chapter 12: Midnight Harbor', 'Chapter I'):
+            self.assertFalse(ex._是独立卷标(title), f'不得误判为卷标: {title}')
+
+    def test_检测分卷识别两个Volume且不吞Chapter(self):
+        chapters = [
+            ('Volume 1: The Lantern', ''),
+            ('Chapter 1: Midnight Harbor', 'The boat drifted slowly into the harbor under a pale moon.'),
+            ('Chapter 2: Dawn', 'Morning light spilled across the rooftops of the sleeping town.'),
+            ('Volume 2: The Mist', ''),
+            ('Chapter 3: Fog', 'A thick silver fog rolled down from the hills before sunrise.'),
+        ]
+        groups = ex.检测分卷(chapters)
+        vol_titles = [v for v, _ in groups if v is not None]
+        self.assertEqual(2, len(vol_titles))
+        self.assertEqual(['Volume 1: The Lantern', 'Volume 2: The Mist'], vol_titles)
+        for v in vol_titles:
+            self.assertFalse(v.startswith('Chapter'))
+        self.assertEqual(3, sum(len(items) for _, items in groups))
+        self.assertEqual('Chapter 1: Midnight Harbor', groups[0][1][0][0])
+
+
+@unittest.skipUnless(ex.is_available(), 'ebooklib 未安装则跳过英文 EPUB 导出测试')
+class Test英文EPUB导出(unittest.TestCase):
+    """纯英文 TXT 自动适配: 元数据 / XHTML lang / 分卷 / 封面 / CSS / 扉页"""
+
+    TITLE = 'The Lantern of Midnight Harbor'
+    BODY_1 = ('The lantern swung above the midnight harbor while gulls cried in the distance.\n'
+              'Every ship had returned except one, and nobody dared to speak its name aloud.\n'
+              'She tightened her coat against the salt wind and walked toward the pier.')
+    BODY_2 = ('A pale mist gathered at the edge of the water before the bells rang twice.\n'
+              'Footsteps echoed along the empty boardwalk, soft but unmistakably close.\n'
+              'Somewhere beyond the reef a horn answered from the depths of the fog.')
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='epub_en_')
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _写英文txt(self):
+        p = Path(self.tmp) / 'lantern_harbor.txt'
+        p.write_text(
+            f'## Volume 1: The Lantern\n\n'
+            f'## Chapter 1: Midnight Harbor\n{self.BODY_1}\n\n'
+            f'## Volume 2: The Mist\n\n'
+            f'## Chapter 2: Fog\n{self.BODY_2}\n',
+            encoding='utf-8',
+        )
+        return str(p)
+
+    def test_英文导出元数据与XHTML语言属性(self):
+        import zipfile
+        from ebooklib import epub as e
+        ep = ex.txt_to_epub(self._写英文txt(), title=self.TITLE, author='A. Writer',
+                            include_jacket=True)
+        self.assertIsNotNone(ep)
+        book = e.read_epub(ep)
+        self.assertEqual('en', book.get_metadata('DC', 'language')[0][0])
+
+        with zipfile.ZipFile(ep) as zf:
+            opf_name = next(n for n in zf.namelist() if n.endswith('.opf'))
+            opf_text = zf.read(opf_name).decode('utf-8')
+            self.assertIn('dc:language>en</dc:language>', opf_text.replace(' ', ''))
+
+        chapter_docs = [i for i in book.get_items()
+                        if i.get_type() == ITEM_DOCUMENT and 'chap_' in i.get_name()]
+        self.assertEqual(2, len(chapter_docs))
+        for item in chapter_docs:
+            raw = item.get_content().decode('utf-8')
+            self.assertIn('lang="en"', raw)
+            self.assertIn('xml:lang="en"', raw)
+
+        # 扉页文案使用自然英文, lang 同步为 en
+        jacket = next(i for i in book.get_items()
+                      if i.get_type() == ITEM_DOCUMENT and 'jacket' in i.get_name())
+        jacket_raw = jacket.get_content().decode('utf-8')
+        self.assertIn('lang="en"', jacket_raw)
+        self.assertIn('Shijuan · E-Book Edition', jacket_raw)
+        self.assertIn('By A. Writer', jacket_raw)
+        self.assertNotIn('著：', jacket_raw)
+        self.assertNotIn('仅供个人离线阅读备份', jacket_raw)
+
+    def test_英文导出TOC为两个分卷(self):
+        from ebooklib import epub as e
+        ep = ex.txt_to_epub(self._写英文txt(), title=self.TITLE)
+        book = e.read_epub(ep)
+        self.assertEqual(2, len(book.toc))
+        self.assertEqual('Volume 1: The Lantern', book.toc[0][0].title)
+        self.assertEqual('Volume 2: The Mist', book.toc[1][0].title)
+        self.assertEqual(1, len(book.toc[0][1]))
+        self.assertEqual(1, len(book.toc[1][1]))
+        self.assertEqual('Chapter 1: Midnight Harbor', book.toc[0][1][0].title)
+        self.assertEqual('Chapter 2: Fog', book.toc[1][1][0].title)
+
+    def test_英文封面按单词边界折行与By作者(self):
+        try:
+            from PIL import ImageDraw
+        except Exception as exc:
+            self.skipTest(f'PIL 不可用: {exc}')
+
+        drawn = []
+        orig_text = ImageDraw.ImageDraw.text
+
+        def _capture(self_draw, xy, text, *args, **kwargs):
+            drawn.append(text)
+            return orig_text(self_draw, xy, text, *args, **kwargs)
+
+        with mock.patch.object(ImageDraw.ImageDraw, 'text', _capture):
+            png = ex.生成默认封面(self.TITLE, author='A. Writer', language='en')
+        self.assertTrue(png and png.startswith(b'\x89PNG'))
+
+        title_lines = [t for t in drawn
+                       if t not in ('By A. Writer', 'Shijuan · E-Book Edition')]
+        self.assertTrue(1 <= len(title_lines) <= 4)
+        for ln in title_lines:
+            self.assertLessEqual(len(ln), 22, f'英文封面行超宽: {ln}')
+        words = set(w for ln in title_lines for w in ln.split())
+        self.assertIn('Lantern', words)
+        self.assertIn('Midnight', words)
+        # 不残留按中文字符数硬切的碎词
+        for frag in ('Lante', 'rn', 'Midni', 'ght'):
+            self.assertNotIn(frag, words)
+        self.assertIn('By A. Writer', drawn)
+        self.assertIn('Shijuan · E-Book Edition', drawn)
+        self.assertFalse(any(t.startswith('著：') for t in drawn))
+
+    def test_超长单词才字符断行(self):
+        lines = ex._英文标题折行('The Pneumonoultramicroscopicsilicovolcanoconiosis Story')
+        self.assertTrue(1 <= len(lines) <= 4)
+        # 普通单词不被硬切
+        words = set(w for ln in lines for w in ln.split())
+        self.assertIn('The', words)
+        self.assertIn('Story', words)
+
+    def test_英文CSS分流与中文零回归(self):
+        from ebooklib import epub as e
+
+        # 英文书 CSS
+        ep_en = ex.txt_to_epub(self._写英文txt(), title=self.TITLE)
+        book_en = e.read_epub(ep_en)
+        css_en = next(i.get_content().decode('utf-8') for i in book_en.get_items()
+                      if (i.get_name() or '').endswith('.css'))
+        self.assertNotIn('text-indent: 2em', css_en)
+        self.assertIn('Georgia, "Times New Roman", "Palatino Linotype", serif', css_en)
+        self.assertIn('text-indent: 0; margin-bottom: 0.8em;', css_en)
+        self.assertIn('hyphens: auto; text-align: left;', css_en)
+
+        # 中文书默认 auto 保持 zh-CN 与原有 CSS/文案完全不变
+        p_zh = Path(self.tmp) / '中文书.txt'
+        p_zh.write_text('## 第一章 灯火\n夜色深沉，港口的灯火在风雨中摇曳不定，行人沿着长街匆匆归去。\n',
+                        encoding='utf-8')
+        ep_zh = ex.txt_to_epub(str(p_zh), title='灯火长街', author='佚名',
+                               include_jacket=True)
+        book_zh = e.read_epub(ep_zh)
+        self.assertEqual('zh-CN', book_zh.get_metadata('DC', 'language')[0][0])
+        css_zh = next(i.get_content().decode('utf-8') for i in book_zh.get_items()
+                      if (i.get_name() or '').endswith('.css'))
+        self.assertIn('text-indent: 2em', css_zh)
+        self.assertNotIn('Palatino Linotype', css_zh)
+        import zipfile
+        with zipfile.ZipFile(ep_zh, 'r') as zf:
+            chap_zh_name = next(n for n in zf.namelist() if n.endswith('chap_1.xhtml'))
+            jacket_zh_name = next(n for n in zf.namelist() if n.endswith('jacket.xhtml'))
+            chap_zh_raw = zf.read(chap_zh_name).decode('utf-8')
+            jacket_zh_raw = zf.read(jacket_zh_name).decode('utf-8')
+        self.assertIn('lang="zh-CN"', chap_zh_raw)
+        self.assertIn('仅供个人离线阅读备份', jacket_zh_raw)
+        self.assertIn('lang="zh-CN"', jacket_zh_raw)
+
+        # 中文封面仍保留原有「著：」与中文底栏
+        from PIL import ImageDraw
+        drawn_zh = []
+        orig_text = ImageDraw.ImageDraw.text
+
+        def _capture_zh(self_draw, xy, text, *args, **kwargs):
+            drawn_zh.append(text)
+            return orig_text(self_draw, xy, text, *args, **kwargs)
+
+        with mock.patch.object(ImageDraw.ImageDraw, 'text', _capture_zh):
+            ex.生成默认封面('灯火长街', author='佚名')
+        self.assertIn('著：佚名', drawn_zh)
+        self.assertIn('拾卷 · 离线典藏', drawn_zh)
+        self.assertNotIn('By 佚名', drawn_zh)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

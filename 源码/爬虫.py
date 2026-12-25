@@ -411,6 +411,55 @@ def _chapter_sort_key(chap):
     return 9999
 
 
+_英文导航标题集合 = frozenset({
+    'previous', 'next', 'prev', 'previous chapter', 'next chapter',
+    'start reading', 'first chapter', 'latest chapter', 'login', 'sign in',
+    'sign up', 'register', 'bookmark', 'home', 'table of contents',
+})
+
+_EN前置词_RE = re.compile(
+    r'^\s*(?:prologue|preface|foreword|introduction)\b', re.IGNORECASE)
+_EN后置词_RE = re.compile(
+    r'^\s*(?:epilogue|afterword|extra|side\s+story|interlude|bonus\s+chapter)\b',
+    re.IGNORECASE)
+_EN正文章_RE = re.compile(
+    r'^\s*(?:(?:vol\.?|volume|book)\s*(\d+(?:\.\d+)?)\s*[-:–—#]?\s*)?'
+    r'(?:chapter|ch\.?|episode|ep\.?|part|section)\s*(\d+(?:\.\d+)?)',
+    re.IGNORECASE)
+
+
+def _是英文导航标题(title: str) -> bool:
+    """英文纯导航链接判定: 仅做**完整链接文本**精确匹配 (大小写不敏感)。
+
+    绝不用子串 —— 'Chapter 12: Coming Home' / 'Chapter 3: The Next Morning'
+    均不在集合内, 必须完整保留。
+    """
+    if not title:
+        return False
+    规范化 = ' '.join(str(title).strip().lower().split())
+    return 规范化 in _英文导航标题集合
+
+
+def _英文标题排序键(title: str):
+    """英文标题排序键: (类别, 卷号, 章号)。
+
+    类别: 0=前置(prologue 等) / 1=正文(支持可选 Vol./Volume/Book N + Chapter 等整数或小数) /
+          3=后置(epilogue 等)。不匹配英文模式返回 None, 交回原中文/URL 规则。
+    """
+    if not title or not isinstance(title, str):
+        return None
+    if _EN前置词_RE.match(title):
+        return (0, 0, 0.0)
+    if _EN后置词_RE.match(title):
+        return (3, 0, 0.0)
+    m = _EN正文章_RE.match(title)
+    if m:
+        卷号 = float(m.group(1)) if m.group(1) else 0.0
+        章号 = float(m.group(2))
+        return (1, 卷号, 章号)
+    return None
+
+
 def _过短给后续页机会(页序: int) -> bool:
     """内容过短时是否给一次后续页机会 (C 修法, 2026-10-13)。
 
@@ -827,6 +876,7 @@ class NovelSpider:
         self._限频最大退避 = 0     # 本次任务最大退避秒数 (汇总报告用)
         self._反爬统计 = {}        # 本次任务反爬机制命中统计 {机制: 次数}
         self._质检记录 = []        # 本次任务各章质检报告 (整书汇总用)
+        self._跨章去噪账单 = {}    # 本次任务成品跨章去噪账单 (收尾写回时填充)
         self._连续失败章数 = 0     # 连续失败章计数 (≥3 时 _fetch_with_retry 快速跳过外层补试)
         self._引擎管理器 = _引擎管理器   # 多引擎请求 (curl_cffi/cloudscraper, 可为 None)
         self._引擎统计 = {}        # 本次任务多引擎成功请求统计 {引擎: 次数}
@@ -1758,6 +1808,28 @@ class NovelSpider:
                 if catalog_link:
                     break
 
+            # 英文目录跳转词 (大小写不敏感; 中文词表未命中时再查, 不改中文原逻辑)
+            if not catalog_link:
+                _en_catalog_texts = ('table of contents', 'contents', 'all chapters',
+                                     'chapter list', 'chapters', 'index')
+                for _en_text in _en_catalog_texts:
+                    links = soup.find_all(
+                        'a', string=lambda s, _w=_en_text: bool(s) and _w in ' '.join(str(s).split()).lower())
+                    for link in links:
+                        href = link.get('href', '') or ''
+                        if not href:
+                            continue
+                        if novel_id and novel_id in href:
+                            catalog_link = href
+                            _log.info(f"找到英文章节目录链接: {catalog_link} (验证小说ID: {novel_id})")
+                            break
+                        elif not novel_id and ' '.join(link.get_text().split()).lower() == _en_text:
+                            catalog_link = href
+                            _log.info(f"找到英文章节目录链接: {catalog_link}")
+                            break
+                    if catalog_link:
+                        break
+
             # 如果找到章节目录链接，访问该链接获取章节列表
             if catalog_link:
                 if not catalog_link.startswith('http'):
@@ -2115,6 +2187,11 @@ class NovelSpider:
                 nav_filtered += 1
                 _log.info(f"[章节过滤] 移除导航链接: '{title_stripped[:30]}' -> {chap['url']}")
                 continue
+            # 英文纯导航词: 严格完整文本匹配, 放在统一收口处覆盖所有选择器分支
+            if _是英文导航标题(title_stripped):
+                nav_filtered += 1
+                _log.info(f"[章节过滤] 移除英文导航链接: '{title_stripped[:30]}' -> {chap['url']}")
+                continue
             # 过滤目录/列表/首页链接 (URL 特征: list/mulu/catalog 页, 站点根,
             # 以及**实网取证到的导航/功能页名**) —— 2026-10-08: <站点> 的
             # 「[寻找更多新章] -> /<书号>/liked.html」不在原词表里, 被当章节抓,
@@ -2142,25 +2219,30 @@ class NovelSpider:
         # 根据参数决定是否进行章节排序
         if sort_chapters:
             _log.info("\n[章节排序] 启用章节排序")
-            # 尝试按章节顺序排序
+            # 尝试按章节顺序排序 (统一返回 (类别, 卷号, 章号) 元组, 防中英混排 int/tuple 比较报错)
             def chapter_sort_key(chap):
                 title = chap['title']
+                # 英文标题优先识别 (前置/正文含分卷/后置; 未命中走下方原中文逻辑)
+                _en_key = _英文标题排序键(title)
+                if _en_key is not None:
+                    _log.debug(f"[排序键值] '{title[:30]}' -> {_en_key} (英文模式)")
+                    return _en_key
                 # 提取章节号
 
                 # 特殊处理楔子
                 if '楔子' in title:
                     _log.debug(f"[排序键值] '{title[:30]}' -> 0 (楔子)")
-                    return 0
+                    return (0, 0, 0.0)
 
                 # 特殊处理"开始阅读"，视为第1章
                 if '开始阅读' in title:
                     _log.debug(f"[排序键值] '{title[:30]}' -> 1 (开始阅读)")
-                    return 1
+                    return (1, 0, 1.0)
 
                 # 特殊处理番外
                 if '番外' in title:
                     _log.debug(f"[排序键值] '{title[:30]}' -> 99999 (番外)")
-                    return 99999
+                    return (3, 0, 0.0)
 
                 # 中文数字映射
                 chinese_nums = {'零': 0, '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9, '十': 10}
@@ -2192,12 +2274,12 @@ class NovelSpider:
                             if num_str.isdigit():
                                 key = int(num_str)
                                 _log.debug(f"[排序键值] '{title[:30]}' -> {key} (模式{i+1}: 数字)")
-                                return key
+                                return (1, 0, key)
                             # 如果是中文数字
                             if num_str in chinese_nums:
                                 key = chinese_nums[num_str]
                                 _log.debug(f"[排序键值] '{title[:30]}' -> {key} (模式{i+1}: 中文数字)")
-                                return key
+                                return (1, 0, key)
                             # 尝试解析复杂中文数字（如二十三）
                             if '十' in num_str:
                                 parts = num_str.split('十')
@@ -2205,9 +2287,9 @@ class NovelSpider:
                                 ones = chinese_nums.get(parts[1], 0) if len(parts) > 1 and parts[1] else 0
                                 key = tens * 10 + ones
                                 _log.debug(f"[排序键值] '{title[:30]}' -> {key} (模式{i+1}: 复杂中文数字)")
-                                return key
+                                return (1, 0, key)
                             _log.debug(f"[排序键值] '{title[:30]}' -> 9999 (模式{i+1}: 无法解析)")
-                            return 9999
+                            return (2, 0, 0.0)
                         except (ValueError, KeyError, IndexError):
                             pass  # 该模式解析失败, 尝试下一模式
 
@@ -2228,13 +2310,13 @@ class NovelSpider:
                         try:
                             key = int(match.group(1))
                             _log.debug(f"[排序键值] '{title[:30]}' -> {key} (URL模式{i+1})")
-                            return key
+                            return (1, 0, key)
                         except (ValueError, IndexError):
                             pass  # 数字转换失败, 尝试下一模式
 
                 # 默认值
                 _log.debug(f"[排序键值] '{title[:30]}' -> 9999 (默认值，无法提取)")
-                return 9999
+                return (2, 0, 0.0)
 
             # 记录排序前的顺序。
             # 2026-10-03: 原为逐章 info 全量打印 —— 2000 章的书单本吐 2000+ 行,
@@ -2830,6 +2912,46 @@ class NovelSpider:
         Returns:
             str: 提取到的正文; 全部候选均未命中时为空串
         """
+        import html as _html
+        import copy as _copy
+        try:
+            from 正文抽取 import (
+                智能抽取正文 as _智能抽取正文,
+                净化正文DOM as _净化正文DOM,
+                提取保真段落 as _提取保真段落,
+                检测文本语种 as _检测文本语种,
+            )
+        except ImportError as e:
+            _log.debug(f'正文抽取模块不可用, 回退原提取链: {type(e).__name__}')
+            _智能抽取正文 = None
+            _净化正文DOM = None
+            _提取保真段落 = None
+            _检测文本语种 = None
+
+        def _像代码文本(文本):
+            """轻量识别 JS/CSS 源码, 防止 Base64 候选把脚本代码误吞成正文。"""
+            if not 文本:
+                return False
+            cjk = sum(1 for ch in 文本 if '\u4e00' <= ch <= '\u9fff')
+            if cjk > max(5, len(文本) * 0.05):
+                return False
+            强标记 = (
+                'function(', 'function (', 'window.', 'document.', 'const ',
+                'var ', 'let ', '=>', 'addEventListener', 'querySelector',
+                '.innerHTML', 'console.log',
+            )
+            命中数 = sum(文本.count(m) for m in 强标记)
+            if 命中数 < 3:
+                return False
+            # "不像英文小说句子"校验: 英文句末(. / ! / ? 后随空格或结尾)密度极低,
+            # 或明显带成块花括号/箭头函数/CSS 规则块
+            句末数 = len(re.findall(r'[.!?]["\')\]]?(?:\s|$)', 文本))
+            词数 = len(re.findall(r'[A-Za-z]+', 文本))
+            句子密度 = 句末数 * 10.0 / max(1, 词数)
+            css块数 = len(re.findall(r'[.#][\w-]+\s*\{[^}]*:[^}]+;', 文本))
+            return (句子密度 < 0.35 or 文本.count('{') >= 2
+                    or '=>' in 文本 or css块数 >= 2)
+
         # 方法1: 尝试从script标签中提取Base64编码内容
         content = ""
 
@@ -2893,12 +3015,28 @@ class NovelSpider:
                         try:
                             decoded_text = decoded_bytes.decode(encoding)
                             if decoded_text and len(decoded_text) > 80:
-                                # 校验解码质量:latin1/utf-16对任意字节都不抛异常,
-                                # 需检查是否含中文字符(UTF-8中文小说的标志)
+                                # Base64 防误吞 JS/CSS: 明显是代码源码的候选直接跳过,
+                                # 并跳出编码循环(避免同一字节流换 utf-16/latin1 解出乱码假中文)
+                                if _像代码文本(decoded_text):
+                                    _log.info(f"  匹配 {i+1} (使用{encoding}) 解码为脚本/样式代码，跳过")
+                                    break
+                                # 校验解码质量: latin1/utf-16 对任意字节都不抛异常,
+                                # 需检查是否含中文字符; 纯英文小说通常在 utf-8 分支已放行,
+                                # 仅当 latin1 无控制字节且剥除标签后确有英文句子与标点时才放行
                                 cjk_count = sum(1 for c in decoded_text if '\u4e00' <= c <= '\u9fff')
-                                # 非utf-8/gbk类编码,要求中文比例较高才算有效
                                 if encoding in ('latin1', 'utf-16', 'utf-16le', 'utf-16be'):
-                                    if cjk_count < len(decoded_text) * 0.15:
+                                    _是纯净英文 = False
+                                    if (encoding == 'latin1'
+                                            and _检测文本语种 is not None
+                                            and not re.search(r'[\x00-\x08\x0e-\x1f\x7f-\x9f]', decoded_text)):
+                                        _去标文本 = re.sub(r'<[^>]+>', ' ', decoded_text)
+                                        _英词数 = len(re.findall(r'[A-Za-z\u00c0-\u024f]{2,}', _去标文本))
+                                        _是纯净英文 = (
+                                            _检测文本语种(_去标文本) == 'en'
+                                            and _英词数 >= 25
+                                            and any(ch in _去标文本 for ch in '.!?')
+                                        )
+                                    if cjk_count < len(decoded_text) * 0.15 and not _是纯净英文:
                                         _log.info(f"  匹配 {i+1} (使用{encoding}) 解码成功但中文占比过低({cjk_count}/{len(decoded_text)})，跳过")
                                         continue
                                 _log.info(f"  匹配 {i+1} (使用{encoding}) 解码成功，长度: {len(decoded_text)} 字符")
@@ -2963,8 +3101,14 @@ class NovelSpider:
                                 padding = '=' * ((4 - len(base64_content) % 4) % 4)
                                 decoded_bytes = base64.b64decode(base64_content + padding)
                                 decoded_text = decoded_bytes.decode('utf-8', errors='ignore')
+                                # 与 1.1 一致拦截脚本代码, 防止 atob() 候选绕过过滤
+                                if _像代码文本(decoded_text):
+                                    _log.info(f"script 正则候选为脚本代码，跳过 (长度 {len(decoded_text)})")
+                                    continue
                                 # 从HTML中提取文本 (separator='\n' 保留段落边界, 根因①)
                                 soup_decoded = BeautifulSoup(decoded_text, 'lxml')
+                                for sc in soup_decoded(['script', 'style', 'noscript']):
+                                    sc.decompose()
                                 text = soup_decoded.get_text('\n', strip=True)
                                 if text:
                                     content += text + '\n\n'
@@ -3041,6 +3185,8 @@ class NovelSpider:
                 _log.info(f"[通用解密] 失败: {e}")
 
         # 方法2: 尝试查找特定的内容容器
+        _智能命中 = False
+        _短智能候选 = ''
         if not content or len(content) < 500:
             # 尝试各种可能的内容容器选择器
             # 根据网站添加不同的内容选择器
@@ -3090,110 +3236,176 @@ class NovelSpider:
                 '.novel_text',
                 '.chapter_text'
             ]
-                        
-            # 针对siteR网站添加专门的选择器
+
             # Wave 2 批次3: 站点专属"正文选择器"一律走适配器 (阶段 '正文选择器')
             _额外选择器 = _站点策略(chapter_url, '正文选择器')
             if _额外选择器:
                 content_selectors.extend(list(_额外选择器))
-                        
-            for selector in content_selectors:
-                content_div = soup.select_one(selector)
-                if content_div:
-                    _log.info(f"找到内容容器: {selector}")
-                    # 移除脚本和样式
-                    for script in content_div(['script', 'style']):
-                        script.decompose()
-                    # 移除导航元素
-                    for nav in content_div(['nav', 'footer', 'aside']):
-                        nav.decompose()
-                    # siteX: word_read 内剔除标题(h3)/导航/广告元素,
-                    # 避免 "第X部分（第1页）" 等标题混入正文
-                    # Wave 2 批次3: 站点专属"容器预处理"(踢掉标题/导航元素)走适配器
-                    _剔除 = _站点策略(chapter_url, '正文容器预处理', 轮次='剔除元素')
-                    if _剔除:
-                        for el in content_div(list(_剔除)):
-                            el.decompose()
-                    # 获取文本
-                    text = content_div.get_text(separator='\n\n', strip=True)
-                                
-                    # 针对siteR网站的特殊处理
-                    # Wave 2 批次3: 站点专属"严格行过滤"走适配器 (阶段 '正文清理')
-                    _严格结果 = _站点策略(chapter_url, '正文清理',
-                                       轮次='严格行过滤', text=text)
-                    if _严格结果 is not None:
-                        content = _严格结果
-                        _log.info(f"过滤后内容长度: {len(content)} 字符")
-                    else:
-                        # 其他网站使用更宽松的过滤条件
-                        lines = text.split('\n')
-                        filtered_lines = []
-                                    
-                        # 定义更全面的过滤关键词
-                        # (站点广告词/推荐书名已外置站点表 ad_rules,
-                        #  输出经 clean_content(site_url) 按域名合并过滤 — D层)
-                        filter_keywords = [
-                            '上一章', '下一章', '章节目录', '保存书签', '请勿开启浏览器阅读模式',
-                            '相邻推荐', '加入书架', '返回顶部', '首页', '末页', '登录', '注册',
-                            '搜索', 'Copyright', '版权所有', '本站所有内容', '一秒记住新域名',
-                            '番外+大结局', '最新章节', '全文阅读', '免费阅读'
-                        ]
+            # Wave 2 批次3: 站点专属"容器预处理"(踢掉标题/导航元素)走适配器
+            _剔除 = _站点策略(chapter_url, '正文容器预处理', 轮次='剔除元素')
 
-                        # 定义广告模式
-                        ad_patterns = [
-                            r'第\d+章.*?一秒记住新域名',
-                            r'[《》].*?最新章节',
-                            r'[《》].*?全文阅读',
-                            r'[《》].*?免费阅读'
-                        ]
-                                    
-                        for line in lines:
-                            stripped_line = line.strip()
-                            if stripped_line:
-                                # 检查是否包含过滤关键词
-                                if any(keyword in stripped_line for keyword in filter_keywords):
-                                    continue
-                                            
-                                # 检查是否匹配广告模式
-                                ad_match = False
-                                for pattern in ad_patterns:
-                                    if re.search(pattern, stripped_line):
-                                        ad_match = True
-                                        break
-                                if ad_match:
-                                    continue
-                                            
-                                # 检查是否为有效的小说内容
-                                if len(stripped_line) > 15 or any(char in stripped_line for char in ['，', '。', '！', '？', '；', '：', '“', '”', '‘', '’', '（', '）']):
-                                    filtered_lines.append(stripped_line)
-                                    
-                        content = '\n\n'.join(filtered_lines)
-                                    
-                        # 对于siteV网站，进行额外的过滤
-                        # Wave 2 批次3: 站点专属"段落清理"走适配器 (阶段 '正文清理')
+            # 探测适配器是否声明了严格行过滤 / 段落清理 (空文本探测, 不修改 DOM)
+            _有严格行过滤 = _站点策略(
+                chapter_url, '正文清理', 轮次='严格行过滤', text='') is not None
+            _有段落清理 = _站点策略(
+                chapter_url, '正文清理', 轮次='段落清理',
+                content='', 过滤词=[]) is not None
+            _专属容器模式 = bool(_额外选择器) or _有严格行过滤 or _有段落清理
+
+            # 定义更全面的过滤关键词
+            # (站点广告词/推荐书名已外置站点表 ad_rules,
+            #  输出经 clean_content(site_url) 按域名合并过滤 — D层)
+            filter_keywords = [
+                '上一章', '下一章', '章节目录', '保存书签', '请勿开启浏览器阅读模式',
+                '相邻推荐', '加入书架', '返回顶部', '首页', '末页', '登录', '注册',
+                '搜索', 'Copyright', '版权所有', '本站所有内容', '一秒记住新域名',
+                '番外+大结局', '最新章节', '全文阅读', '免费阅读'
+            ]
+
+            # 定义广告模式
+            ad_patterns = [
+                r'第\d+章.*?一秒记住新域名',
+                r'[《》].*?最新章节',
+                r'[《》].*?全文阅读',
+                r'[《》].*?免费阅读'
+            ]
+
+            def _正文足够(候选文本):
+                """中文 ≥ 80 字, 或英文有效词数 ≥ 30 / 字符 ≥ 120 视为有效正文。"""
+                if not 候选文本:
+                    return False
+                文本串 = 候选文本.strip()
+                中文数 = sum(1 for ch in 文本串 if '\u4e00' <= ch <= '\u9fff')
+                if 中文数 >= 80:
+                    return True
+                语种 = _检测文本语种(文本串) if _检测文本语种 is not None else 'zh'
+                if 语种 == 'en':
+                    词数 = len(re.findall(r'[A-Za-z\u00c0-\u024f]+', 文本串))
+                    return 词数 >= 30 or len(文本串) >= 120
+                return False
+
+            def _宽松过滤(原文本):
+                filtered_lines = []
+                for line in 原文本.split('\n'):
+                    stripped_line = line.strip()
+                    if not stripped_line:
+                        continue
+                    # 检查是否包含过滤关键词
+                    if any(keyword in stripped_line for keyword in filter_keywords):
+                        continue
+                    # 检查是否匹配广告模式
+                    ad_match = False
+                    for pattern in ad_patterns:
+                        if re.search(pattern, stripped_line):
+                            ad_match = True
+                            break
+                    if ad_match:
+                        continue
+                    # 短行保留条件兼容英文句点/感叹/问号/引号, 不删英文短对白
+                    if (len(stripped_line) > 15 or any(
+                            char in stripped_line for char in (
+                                '，', '。', '！', '？', '；', '：', '“', '”', '‘', '’', '（', '）',
+                                '.', '!', '?', '"', "'", '…', '—'))):
+                        filtered_lines.append(stripped_line)
+                return '\n\n'.join(filtered_lines)
+
+            # 通用站点优先走 正文抽取 智能抽取 (DOM 净化 + 容器打分 + 保真段落)
+            if not _专属容器模式 and _智能抽取正文 is not None:
+                try:
+                    智能正文, 元信息 = _智能抽取正文(
+                        soup, 额外剔除选择器=_剔除, 语种='auto')
+                except Exception as e:
+                    _log.debug(f'智能抽取正文失败, 走选择器兜底: {type(e).__name__}')
+                    智能正文, 元信息 = '', {}
+                if _正文足够(智能正文):
+                    # 走后续站点清理钩子 (通用站点通常为 None, 保持原文)
+                    _严格结果 = _站点策略(chapter_url, '正文清理',
+                                       轮次='严格行过滤', text=智能正文)
+                    if _严格结果 is not None:
+                        智能正文 = _严格结果
+                    else:
                         _段落 = _站点策略(chapter_url, '正文清理', 轮次='段落清理',
-                                         content=content, 过滤词=filter_keywords)
+                                         content=智能正文, 过滤词=filter_keywords)
                         if _段落 is not None:
-                            content = _段落
-                    if content:
-                        _log.info(f"从容器提取到内容，长度: {len(content)} 字符")
-                        break
-                        
+                            智能正文 = _段落
+                    if 智能正文:
+                        content = 智能正文
+                        _智能命中 = True
+                        _log.info(
+                            f"智能抽取正文命中 ({元信息.get('容器描述', '')})，长度: {len(content)} 字符")
+                elif 智能正文:
+                    _短智能候选 = 智能正文
+
+            # 适配器专属路径 / 智能抽取未命中时的选择器遍历兜底
+            if not _智能命中:
+                for selector in content_selectors:
+                    content_div = soup.select_one(selector)
+                    if content_div:
+                        _log.info(f"找到内容容器: {selector}")
+                        # 深拷贝容器再清理, 绝不破坏调用方传入的原 soup
+                        容器副本 = _copy.deepcopy(content_div)
+                        # 移除脚本和样式
+                        for script in 容器副本(['script', 'style']):
+                            script.decompose()
+                        # 移除导航元素
+                        for nav in 容器副本(['nav', 'footer', 'aside']):
+                            nav.decompose()
+                        # siteX: word_read 内剔除标题(h3)/导航/广告元素
+                        if _剔除:
+                            for el in 容器副本(list(_剔除)):
+                                el.decompose()
+                        # 获取文本
+                        text = 容器副本.get_text(separator='\n\n', strip=True)
+
+                        # Wave 2 批次3: 站点专属"严格行过滤"走适配器 (阶段 '正文清理')
+                        _严格结果 = _站点策略(chapter_url, '正文清理',
+                                           轮次='严格行过滤', text=text)
+                        if _严格结果 is not None:
+                            content = _严格结果
+                            _log.info(f"过滤后内容长度: {len(content)} 字符")
+                        else:
+                            content = _宽松过滤(text)
+                            # Wave 2 批次3: 站点专属"段落清理"走适配器 (阶段 '正文清理')
+                            _段落 = _站点策略(chapter_url, '正文清理', 轮次='段落清理',
+                                             content=content, 过滤词=filter_keywords)
+                            if _段落 is not None:
+                                content = _段落
+                            # 专属容器或通用容器未取到文本时, 用净化 DOM + 保真段落再试一次
+                            if (not content and not _专属容器模式
+                                    and _净化正文DOM is not None and _提取保真段落 is not None):
+                                净化容器, _ = _净化正文DOM(
+                                    content_div, 额外剔除选择器=_剔除)
+                                if 净化容器 is not None:
+                                    content = _宽松过滤(_提取保真段落(净化容器))
+                        if content:
+                            _log.info(f"从容器提取到内容，长度: {len(content)} 字符")
+                            break
+
             # 如果仍然没有找到内容，对siteR网站尝试直接从整个页面提取
             # Wave 2 批次3: 站点专属"全页兜底"走适配器 (阶段 '正文兜底')
             if not content:
                 _兜底 = _站点策略(chapter_url, '正文兜底', soup=soup)
                 if _兜底:
                     content = _兜底
+                elif _短智能候选:
+                    content = _短智能候选
+
         # 方法3: 尝试使用正则表达式提取长段落
-        if not content or len(content) < 500:
+        if (not content or len(content) < 500) and not _智能命中:
+            # 先剔除 script/style/noscript 整块内容, 防止整页 JS/CSS 混入正文
+            _纯净源码 = re.sub(
+                r'<script[\s\S]*?</script>', '', response.text, flags=re.IGNORECASE)
+            _纯净源码 = re.sub(
+                r'<style[\s\S]*?</style>', '', _纯净源码, flags=re.IGNORECASE)
+            _纯净源码 = re.sub(
+                r'<noscript[\s\S]*?</noscript>', '', _纯净源码, flags=re.IGNORECASE)
             # 移除HTML标签
-            clean_text = re.sub(r'<[^>]+>', '', response.text)
+            clean_text = re.sub(r'<[^>]+>', '', _纯净源码)
             # 分割为段落
             paragraphs = re.split(r'\n\s*\n', clean_text)
             # 过滤段落
             filtered_paragraphs = []
-                        
+
             for para in paragraphs:
                 para = para.strip()
                 if (len(para) > 300 and
@@ -3201,13 +3413,13 @@ class NovelSpider:
                     'http' not in para and
                     '.com' not in para):
                     filtered_paragraphs.append(para)
-                        
+
             if filtered_paragraphs:
                 content = '\n\n'.join(filtered_paragraphs)
                 _log.info(f"使用正则表达式提取到 {len(filtered_paragraphs)} 个段落，总长度: {len(content)} 字符")
-                    
+
         # 方法4: 尝试直接从页面中提取可能的小说内容特征
-        if not content or len(content) < 500:
+        if (not content or len(content) < 500) and not _智能命中:
             # 查找包含引号的长文本（小说对话）
             quote_pattern = r'\"\'[^\"\']{100,}\"\''
             quotes = re.findall(quote_pattern, response.text)
@@ -3250,8 +3462,11 @@ class NovelSpider:
                 content = decoded_content
                 _log.info(f"Base64解码后内容长度: {len(content)} 字符")
             else:
-                # 移除HTML实体
-                content = re.sub(r'&[a-zA-Z]+;', '', content)
+                # 完整解码 HTML 实体 (未知实体由 unescape 原样保留, 不再删 &rsquo; 等字符)
+                try:
+                    content = _html.unescape(content)
+                except Exception as e:
+                    _log.debug(f'HTML 实体解码失败, 保留原文: {type(e).__name__}')
                 # 移除多余的空白
                 content = '\n\n'.join([line.strip() for line in content.split('\n') if line.strip()])
                 # 移除可能的重复内容
@@ -3268,12 +3483,15 @@ class NovelSpider:
                         seen.add(line)
                         unique_lines.append(line)
                 content = '\n'.join(unique_lines)
-                # 清理乱码和特殊字符
-                # 字符类排除 \n (U+000A): 4444 已按 \n\n 重组段落, 此处杀掉换行
-                # 会让整章压成一行 (分段丢失根因, 与 siteP1 分支同类)
-                content = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\xff]', '', content)
-                # 清理重复的标点符号
-                content = re.sub(r'([.!?,;])\1+', r'\1', content)
+                # 清理乱码和特殊字符: 只删 C0 控制符与 DEL (\x7f), 保留 \n 以及
+                # é/à/ñ/ü 等重音字母 (\x80-\xff), 不再误删拉丁扩展字符
+                content = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', content)
+                # 清理重复标点: , ; 压重, ! ? 最多保留 3 个, 英文省略号 3 点及以上保留 '...'
+                content = re.sub(r',{2,}', ',', content)
+                content = re.sub(r';{2,}', ';', content)
+                content = re.sub(r'!{4,}', '!!!', content)
+                content = re.sub(r'\?{4,}', '???', content)
+                content = re.sub(r'\.{3,}', '...', content)
                             
                 # 对于siteO网站，进行额外的清理
                 # Wave 2 批次3: 站点专属"额外清理"走适配器 (阶段 '正文清理')
@@ -4411,10 +4629,22 @@ class NovelSpider:
             except Exception as e:
                 _log.info(f"[质检] 抓取异常: {e}")
                 content = ''
-            报告 = _章节质检器.质检(content, chap.get('title', ''))
+            # clean_content 经 contextvar 传出的统计含本次实际判定语种 ('zh'/'en'/'mixed');
+            # 非空正文时优先采用 ('mixed'/未知按 'auto' 交质检器严格判定), 空正文保持 'auto'。
+            _stats = _最近清洗统计.get()
+            _质检语种 = 'auto'
+            if content and isinstance(_stats, dict):
+                _s语 = _stats.get('语种')
+                if _s语 in ('zh', 'en'):
+                    _质检语种 = _s语
+            报告 = _章节质检器.质检(content, chap.get('title', ''), 语种=_质检语种)
+            报告.章节URL = str(chap.get('url', '') or '')
+            try:
+                报告.章序号 = int(chap.get('index', 0) or chap.get('序号', 0) or 0)
+            except (TypeError, ValueError):
+                报告.章序号 = 0
             # 附加清洗统计 (clean_content 经 contextvar 传出, 同一 worker 上下文内
             # set→get 严格对应本章; 多线程各 worker 上下文隔离不串台)
-            _stats = _最近清洗统计.get()
             if _stats is not None:
                 报告.清洗统计 = dict(_stats)
                 # C6/P1: 过度清洗告警 (只告警不扣分; 纯函数在 内容质检器)
@@ -4453,24 +4683,35 @@ class NovelSpider:
                         _log.info(f"[质检] {报告.LLM建议}")
             except Exception as _le:
                 _log.debug(f'裸 except 吞异常: {type(_le).__name__}: {_le} (LLM 复核失败, 不影响抓取)')
-            self._质检记录.append(报告)
             # 软性未达标 (仅长度/重复率/标点) 且有实际内容: 保留但记录警告
             if content and len(content) >= 100 and not self._是硬伤(报告):
+                报告.已置空 = False
+                self._质检记录.append(报告)
                 _log.info(f"[质检] ⚠️ 软性未达标但内容可读, 保留内容: {报告.摘要()}")
                 return content
+            报告.已置空 = True
+            self._质检记录.append(报告)
             _log.info(f"[质检] ❌ 多次重试仍未通过, 本章保存空占位 (可断点续传重抓): {报告.摘要()}")
         return ''
 
     @staticmethod
     def _是硬伤(报告) -> bool:
-        """质检失败原因中是否含硬伤项 (乱码率/中文占比严重超标)"""
+        """质检失败原因中是否含硬伤项 (乱码率/中英语种占比严重超标/代码盾页)"""
         return any(('乱码率' in r and '>' in r) or
-                   ('中文占比' in r and '<' in r) for r in 报告.原因)
+                   ('中文占比' in r and '<' in r) or
+                   ('英文占比' in r and '<' in r) or
+                   ('疑似代码/盾页' in r) for r in 报告.原因)
 
-    # 章节标记的两族常见写法。通用解析把页面 <title> 当章节名, 各站写法不一,
-    # 所以按"族"分别检查编号连续性, 而不是假定全站统一。
-    _章节号族 = (('部分', re.compile(r'第\s*(\d+)\s*部分')),
-                ('章', re.compile(r'第\s*(\d+)\s*章')))
+    # 章节标记的常见写法族 (中英文并存): 通用解析把页面 <title> 当章节名,
+    # 各站写法不一, 所以按"族"分别检查编号连续性, 而不是假定全站统一。
+    _章节号族 = (
+        ('部分', re.compile(r'第\s*(\d+)\s*部分'), False),
+        ('章', re.compile(r'第\s*(\d+)\s*章'), False),
+        ('Chapter', re.compile(r'(?i)\b(?:chapter|ch\.?)\s*(\d+)\b'), True),
+        ('Part', re.compile(r'(?i)\bpart\s*(\d+)\b'), True),
+        ('Episode', re.compile(r'(?i)\b(?:episode|ep\.?)\s*(\d+)\b'), True),
+    )
+    _英文卷前缀_RE = re.compile(r'(?i)\b(?:volume|vol\.?|book)\s*(\d+|[IVXLCDM]+)\b')
 
     def _检查输出一致性(self, output_file, novel_title):
         """抓完自检: 输出文件是否"缺头/断号/重号", 或混进了别的书。
@@ -4478,6 +4719,7 @@ class NovelSpider:
         2026-10-08 事故倒逼 (`抓取结果/novel.txt`): 一本书**缺「第 1 部分」**
         且**混进了另一本书的章节**, 全程没有任何报警 —— 是用户在浏览器里
         手动查看才发现的。本方法只读输出文件, 不改动任何东西。
+        Phase 2 (T2.3) 扩展支持英文 Chapter/Part/Episode 编号族。
 
         Returns:
             list[str]: 问题描述 (空列表 = 未发现问题)
@@ -4499,23 +4741,47 @@ class NovelSpider:
         if not 标记:
             return 问题
 
-        # ① 每个命名族: 缺头 / 断号 / 重号
-        for 族名, 族 in self._章节号族:
-            号s = [m.group(1) for m in (族.search(t) for t in 标记) if m]
-            if not 号s:
+        # ① 每个命名族: 缺头 / 断号 / 重号 (英文族带卷前缀时按 (卷, 章) 避免跨卷误报重号)
+        for 族名, 族, 是英文族 in self._章节号族:
+            命中项 = []
+            for t in 标记:
+                m = 族.search(t)
+                if m:
+                    vm = self._英文卷前缀_RE.search(t) if 是英文族 else None
+                    卷键 = vm.group(1).upper() if vm else ''
+                    命中项.append((卷键, int(m.group(1))))
+            if not 命中项:
                 continue
-            数字 = sorted({int(x) for x in 号s})
+            存在多卷 = 是英文族 and len({v for v, _ in 命中项 if v}) >= 2
+            标签名 = f'「{族名} N」' if 是英文族 else f'「第 N {族名}」'
+            if 存在多卷:
+                # 跨多卷独立编号: 仅检测同卷内重号, 不把不同卷的 Chapter 1 误判重号
+                键计数 = {}
+                for 键 in 命中项:
+                    键计数[键] = 键计数.get(键, 0) + 1
+                重复复合 = [f'Vol.{v} #{n}' for (v, n), cnt in sorted(键计数.items()) if cnt > 1]
+                if 重复复合:
+                    问题.append(f'{标签名}同卷重号 {len(重复复合)} 个 (前几个: '
+                                f'{重复复合[:8]}) —— 疑似两份来源/两本书被写进同一文件')
+                continue
+
+            号s = [n for _, n in 命中项]
+            数字 = sorted(set(号s))
             if 数字[0] > 1:
-                问题.append(f'疑似缺头: 「第 N {族名}」从 {数字[0]} 开始, '
-                            f'缺第 1-{数字[0] - 1} {族名}')
+                if 是英文族:
+                    问题.append(f'疑似缺头: {标签名}从 {数字[0]} 开始, '
+                                f'缺 {族名} 1-{数字[0] - 1}')
+                else:
+                    问题.append(f'疑似缺头: {标签名}从 {数字[0]} 开始, '
+                                f'缺第 1-{数字[0] - 1} {族名}')
             现有 = set(数字)
             缺 = [n for n in range(数字[0], 数字[-1] + 1) if n not in 现有]
             if 缺:
-                问题.append(f'「第 N {族名}」断号 {len(缺)} 处: 缺 {缺[:8]}')
+                问题.append(f'{标签名}断号 {len(缺)} 处: 缺 {缺[:8]}')
             # 重号 = 同一章号出现多次 → 典型"两份来源(或多本书)被合并写入"
-            重复 = sorted({int(x) for x in 号s if 号s.count(x) > 1})
+            重复 = sorted({n for n in 号s if 号s.count(n) > 1})
             if 重复:
-                问题.append(f'「第 N {族名}」重号 {len(重复)} 个 (前几个: '
+                问题.append(f'{标签名}重号 {len(重复)} 个 (前几个: '
                             f'{重复[:8]}) —— 疑似两份来源/两本书被写进同一文件')
 
         # ② 混入其它书: 用同目录其它文件名做词表 (文件名常带装饰, 按分隔符切词)
@@ -4540,7 +4806,7 @@ class NovelSpider:
         return 问题
 
     def _生成质检汇总报告(self, output_file, total, failed, 一致性问题=None):
-        """整书完成后生成质检汇总报告 (控制台输出 + 保存到输出文件旁)。
+        """整书完成后生成质检汇总报告 (Phase 2: 原子输出 .质检报告.md + .json 双产物)。
 
         Args:
             一致性问题: `_检查输出一致性` 的结果 (2026-10-08 新增)。有值时
@@ -4549,59 +4815,50 @@ class NovelSpider:
         Returns:
             dict: 一行式摘要 {'质检章数','通过','未通过','平均分'} (供站点历史记录)
         """
-        记录 = self._质检记录
+        记录 = getattr(self, '_质检记录', None) or []
         摘要 = {'质检章数': len(记录), '通过': 0, '未通过': 0, '平均分': 0.0}
-        lines = ['=' * 60, '质检汇总报告', '=' * 60]
         if 记录:
             通过 = sum(1 for r in 记录 if r.有效)
             平均分 = sum(r.得分 for r in 记录) / len(记录)
             摘要.update(通过=通过, 未通过=len(记录) - 通过, 平均分=round(平均分, 1))
-            lines.append(f'质检章节: {len(记录)}/{total}  通过: {通过}  '
-                         f'未通过/软性警告: {len(记录) - 通过}  平均得分: {平均分:.1f}/100')
-            未过 = [r for r in 记录 if not r.有效]
-            if 未过:
-                lines.append(f'未通过章节 ({len(未过)}):')
-                for r in 未过[:20]:
-                    lines.append(f'  - {r.摘要()}')
-                    # C6/P4: LLM 复核建议 (默认关闭; 启用且送到了才有)
-                    if getattr(r, 'LLM建议', ''):
-                        lines.append(f'    ↳ {r.LLM建议}')
-                if len(未过) > 20:
-                    lines.append(f'  ... 其余 {len(未过) - 20} 章详见日志')
-        else:
-            lines.append('无质检记录 (质检器未启用或本次无新增章节)')
-        if self._反爬统计:
-            stats = ', '.join(f'{k}×{v}' for k, v in sorted(self._反爬统计.items()))
-            lines.append(f'反爬对抗统计: {stats}')
-        if self._限频最大退避 > 0:
-            lines.append(f'频率限制最大退避: {self._限频最大退避:.0f} 秒')
-        if self._引擎统计:
-            stats = ', '.join(f'{k}×{v}' for k, v in sorted(self._引擎统计.items()))
-            lines.append(f'多引擎使用统计 (成熟反爬库): {stats}')
-        # 爬取历史统计 (按 URL 维度, 增量爬取依据)
-        if _爬取历史可用 and self._爬取历史统计:
-            hs = self._爬取历史统计
-            stats = ', '.join(f'{k}×{v}' for k, v in hs.items() if v)
-            if stats:
-                lines.append(f'爬取历史统计: {stats}')
-        if getattr(self, '_增量跳过数', 0) > 0:
-            lines.append(f'增量跳过章节: {self._增量跳过数} (未变更, 复用旧输出)')
-        if failed:
-            lines.append(f'抓取失败章节号 ({len(failed)}): {failed}')
-        if 一致性问题:
-            lines.append(f'⚠️ 输出一致性告警 ({len(一致性问题)}):')
-            for _条 in 一致性问题:
-                lines.append(f'  - {_条}')
-        lines.append('=' * 60)
-        文本 = '\n'.join(lines)
-        _log.info(f"\n{文本}")
+
+        元 = getattr(self, '_本次任务元信息', None) or {}
+        书名 = str(元.get('书名') or getattr(self, 'last_novel_title', '') or Path(str(output_file)).stem)
+        来源URL = str(元.get('来源URL') or '')
+        耗时秒 = float(元.get('耗时秒') or 0.0)
+        抓取中断 = bool(元.get('抓取中断', getattr(self, 'last_aborted', False)))
+        历史统计 = getattr(self, '_爬取历史统计', None) if _爬取历史可用 else None
+
         try:
-            # pathlib 锚定输出文件同目录, 防路径穿越
-            报告路径 = Path(str(output_file) + '.质检报告.txt').resolve()
-            报告路径.write_text(文本 + '\n', encoding='utf-8')
-            _log.info(f"[质检] 汇总报告已保存: {报告路径}")
-        except OSError as e:
-            _log.info(f"[质检] 汇总报告保存失败: {e}")
+            from 质检报告生成 import 构建质检结构化数据 as _构建报告, 写入质检报告 as _写报告
+            数据 = _构建报告(
+                质检记录=记录,
+                总章节数=total,
+                失败章节号=failed,
+                书名=书名,
+                来源URL=来源URL,
+                耗时秒=耗时秒,
+                重复章清单=getattr(self, '_重复章清单', None),
+                跨章去噪账单=getattr(self, '_跨章去噪账单', None),
+                一致性问题=一致性问题,
+                反爬统计=getattr(self, '_反爬统计', None),
+                引擎统计=getattr(self, '_引擎统计', None),
+                爬取历史统计=历史统计,
+                增量跳过数=getattr(self, '_增量跳过数', 0),
+                最大退避秒=getattr(self, '_限频最大退避', 0.0),
+                抓取中断=抓取中断,
+            )
+            概 = 数据['概览']
+            _log.info(
+                f"\n{'=' * 60}\n质检汇总报告 · {书名} [评级 {概['综合评级']}]\n"
+                f"质检章节: {概['质检章节数']}/{概['总章节数']}  通过: {概['通过数']}  "
+                f"硬失败: {概['硬失败数']}  软警告: {概['软警告数']}  平均得分: {概['平均得分']:.1f}/100\n"
+                f"{'=' * 60}"
+            )
+            md_path, json_path = _写报告(output_file, 数据)
+            _log.info(f"[质检] 汇总报告已保存: {md_path} (数据: {json_path.name})")
+        except Exception as e:
+            _log.info(f"[质检] 汇总报告保存失败: {type(e).__name__}: {e}")
         return 摘要
 
     def _记录站点历史(self, catalog_url, novel_title, total, failed, output_file, 质检摘要=None):
@@ -4836,6 +5093,63 @@ class NovelSpider:
             idx[cur_title] = '\n'.join(buf).strip()
         return idx
 
+    def _应用跨章去噪到成品(self, output_file) -> dict:
+        """对成品 TXT 执行书级跨章高频去噪并按需原子回写 (T1.4 收尾接线)。
+
+        - 文件不存在或不是普通文件 → 返回空 dict, 不动实例账单以外的任何文件;
+        - 按 '## ' 章节标题行切分文件头与各章 (标题行, 正文), 调 内容清洗.跨章去噪;
+        - 仅当 累计剥离段数 > 0 时才以同目录 .tmp + os.replace 原子回写并记日志,
+          否则零写入 (不改变文件字节与 mtime)。
+
+        Returns:
+            dict: 去噪账单 (文件无效时为空 dict)。
+        """
+        self._跨章去噪账单 = {}
+        if not output_file:
+            return {}
+        try:
+            路径 = Path(output_file)
+        except TypeError as e:
+            _log.debug(f'裸 except 吞异常: {type(e).__name__}: {e} (跨章去噪路径非法)')
+            return {}
+        if not 路径.is_file():
+            return {}
+
+        原文 = 路径.read_text(encoding='utf-8')
+        文件头行 = []
+        章节块 = []   # [(标题行(含 '## '), 正文原文)]
+        当前 = None
+        for 行 in 原文.split('\n'):
+            if 行.startswith('## '):
+                当前 = [行.rstrip('\r'), []]
+                章节块.append(当前)
+            elif 当前 is None:
+                文件头行.append(行)
+            else:
+                当前[1].append(行)
+
+        正文列表 = ['\n'.join(行s).strip() for _标题, 行s in 章节块]
+        from 内容清洗 import 跨章去噪 as _跨章去噪
+        清洗后列表, 账单 = _跨章去噪(正文列表, 最小章数=6, 占比阈值=0.15,
+                                    最小出现章数=3)
+        账单 = 账单 if isinstance(账单, dict) else {}
+        self._跨章去噪账单 = 账单
+        if not (账单.get('累计剥离段数', 0) or 0) > 0:
+            return 账单
+
+        头部文本 = '\n'.join(文件头行).strip('\n')
+        块列表 = [头部文本] if 头部文本.strip() else []
+        for (标题行, _), 新正文 in zip(章节块, 清洗后列表):
+            块列表.append(f'{标题行}\n\n{str(新正文).strip()}')
+        新全文 = '\n\n'.join(块列表).rstrip('\n') + '\n'
+
+        tmp = 路径.with_name(路径.name + '.tmp')
+        tmp.write_text(新全文, encoding='utf-8')
+        os.replace(tmp, 路径)
+        _log.info(f"[跨章去噪] 成品去噪回写完成: 累计剥离 {账单.get('累计剥离段数', 0)} 段 "
+                  f"(命中模板 {账单.get('命中模板数', 0)} 个)")
+        return 账单
+
     def _收尾汇总(self, output_file, catalog_url, novel_title, total, failed,
                   export_epub, 正常完成=True):
         """整书收尾: 暴露统计 + 质检汇总 + 站点历史 + 强制刷盘 + 风控/漂移上报。
@@ -4853,10 +5167,19 @@ class NovelSpider:
         self.last_failed = failed
         self.last_total = total
         self.last_aborted = not 正常完成
+        self._本次任务元信息 = {
+            '书名': novel_title or '',
+            '来源URL': catalog_url or '',
+            '抓取中断': not 正常完成,
+        }
         # 抓完输出一致性自检 (2026-10-08): 缺头/断号/重号/混入其它书 → 报警 + 写进质检报告。
         # 只在"正常完成"时做 —— 用户停止/中断时文件本来就是半截的, 报警只会是噪声。
         一致性问题 = []
         if 正常完成:
+            try:
+                self._应用跨章去噪到成品(output_file)
+            except Exception as e:
+                _log.info(f"[跨章去噪] 成品去噪异常 (不影响收尾): {type(e).__name__}: {e}")
             try:
                 一致性问题 = self._检查输出一致性(output_file, novel_title)
             except Exception as e:
@@ -5116,6 +5439,7 @@ class NovelSpider:
 
         # 任务级统计重置 (同一实例可能连续抓多本书)
         self._质检记录 = []
+        self._跨章去噪账单 = {}
         self._反爬统计 = {}
         self._限频连续次数 = 0
         self._限频最大退避 = 0

@@ -18,6 +18,8 @@ Rust 化端口 (P3 既定收益)。
 目录链接工具 (拆前就在那里); 站点级规则经 sites_config 懒加载 (函数内 try)。
 """
 import hashlib
+import html
+import math
 import re
 
 import 日志 as _app_log
@@ -551,7 +553,97 @@ _ENCODING_FIX_PATTERNS = (
 )
 
 
-def 清洗(content, site_url=None) -> tuple:
+# 英文正常标点 (英文模式下不计入"异常符号行"的符号数)
+_英文正常标点 = frozenset('.,!?;:\'"()-—–“”‘’')
+
+# 英文版权页脚形态 (区别于正文里讨论 copyright 的普通叙事句)
+_英文版权行_RE = re.compile(r'^\s*(?:copyright\b|©|all rights reserved)', re.I)
+
+_短对话引号 = '“”「」『』"\''
+_短对话语调标点 = '。！？!?…'
+
+
+def _判定实际语种(文本: str, 语种: str = 'auto') -> str:
+    """返回 'zh' / 'en' / 'mixed'。显式传入合法语种时直接使用; auto 时优先
+    用 正文抽取.检测文本语种, 不可用时按中文/拉丁字符占比回退。"""
+    if 语种 in ('zh', 'en', 'mixed'):
+        return 语种
+    try:
+        from 正文抽取 import 检测文本语种
+        结果 = 检测文本语种(文本)
+        if 结果 in ('zh', 'en', 'mixed'):
+            return 结果
+    except ImportError as _ie:
+        _log.debug(f'正文抽取模块不可用, 语种检测走占比回退: {_ie}')
+    except Exception as _e:
+        _log.debug(f'裸 except 吞异常: {type(_e).__name__}: {_e} (语种检测异常, 走占比回退)')
+    s = str(文本 or '')
+    cn = sum(1 for c in s if '\u4e00' <= c <= '\u9fff')
+    lat = sum(1 for c in s if ('a' <= c.lower() <= 'z'))
+    有效 = max(1, cn + lat)
+    cn占比, lat占比 = cn / 有效, lat / 有效
+    if cn == 0 and lat > 0:
+        return 'en'
+    if cn占比 < 0.08 and (lat >= 24 or lat占比 >= 0.45):
+        return 'en'
+    if cn占比 >= 0.08 and lat占比 >= 0.35:
+        return 'mixed'
+    return 'zh' if cn占比 >= lat占比 else 'en'
+
+
+def _是有效短对话(行: str) -> bool:
+    """短行是否为正常短对话/短句 (如 “滚！” / "No!" / 好。) 而非导航碎片。
+
+    判据: 含对话引号或句末语调标点, 且含 ≥1 个汉字或 ≥2 个英文字母。
+    """
+    s = (行 or '').strip()
+    if not s:
+        return False
+    if not (any(c in _短对话引号 for c in s)
+            or any(c in _短对话语调标点 for c in s)):
+        return False
+    if any('\u4e00' <= c <= '\u9fff' for c in s):
+        return True
+    return sum(1 for c in s if ('a' <= c.lower() <= 'z')) >= 2
+
+
+def _是英文版权行(行: str) -> bool:
+    s = (行 or '').strip()
+    if not s:
+        return False
+    if _英文版权行_RE.search(s):
+        return True
+    return len(s) <= 140 and 'all rights reserved' in s.lower()
+
+
+def _英文行是否广告(行: str, 额外正则=None) -> bool:
+    """英文模式的 _is_ad_line 等价物: 不把纯子串 Copyright / All Rights Reserved
+    当广告碎片 (版权页脚已由 _是英文版权行 按形态拦截)。线程安全, 不改模块全局表。"""
+    import 目录链接工具 as _dlt
+    if not 行:
+        return False
+    for pat in _dlt._AD_LINE_STRUCT_PATTERNS:
+        if pat.search(行):
+            return True
+    if len(行) < 40:
+        for pat in _dlt._AD_LINE_TAG_PATTERNS:
+            if pat.search(行):
+                return True
+        for frag in _dlt._AD_PHRASE_FRAGMENTS:
+            if frag in ('Copyright', 'All Rights Reserved'):
+                continue
+            if frag in 行:
+                return True
+    for pat in (额外正则 or ()):
+        try:
+            if pat.search(行):
+                return True
+        except Exception as _e:
+            _log.debug(f'裸 except 吞异常: {type(_e).__name__}: {_e} (站点行正则异常)')
+    return False
+
+
+def 清洗(content, site_url=None, 语种='auto') -> tuple:
     """章节正文清洗 (P3 从 爬虫.clean_content 逐字搬出, 2026-10-17)。
 
     纯函数: 只算文本与统计, **不碰 contextvar / 不发事件** —— 那两个出口是
@@ -561,12 +653,17 @@ def 清洗(content, site_url=None) -> tuple:
         content: 待清洗正文
         site_url: 章节页 URL (可选)。提供时按域名加载 站点配置.json 的
             ad_rules 站点级广告增补规则 (关键词 + 行正则), 与内置规则合并。
+        语种: 'auto' (默认自动判定) 或显式指定 'zh' / 'en' / 'mixed'。
 
     Returns:
-        (清洗后正文, 清洗统计 dict) —— 统计含 原始行数 (分母) 与各删除维度。
+        (清洗后正文, 清洗统计 dict) —— 既有数值键保持不变, 另附非数值键
+        '语种' 记录本次实际判定语种 (下游展示/告警层均只读数值键)。
     """
     if not content:
         return "", {}
+
+    _实际语种 = _判定实际语种(content, 语种)
+    _英文模式 = (_实际语种 == 'en')
 
     # 移除零宽/不可见字符 (U+200B 零宽空格 / U+200C ZWNJ / U+200D ZWJ /
     # U+FEFF BOM / U+2060 Word Joiner / U+00AD 软连字符)
@@ -576,18 +673,13 @@ def 清洗(content, site_url=None) -> tuple:
     # 拼音替代串与无意义字符清洗 (P-内容质量: 汉字被拼音替换/控制符/重复标点)
     content = _clean_pinyin_and_noise(content)
 
-    # 移除Unicode编码错误乱码
-    # 1. 十六进制Unicode转义序列 (如 x6700;x65b0;x627e;x56de;xff14;...)
-    # 2. 未解码的编码错误 (如 65294)
-    # 这些通常是HTML编码错误或Base64解码残留
-    while True:
-        old_len = len(content)
-        # 移除十六进制Unicode转义序列 (xHHHH;xHHHH;...格式)
-        content = re.sub(r'x[0-9a-fA-F]{4}(?:;x[0-9a-fA-F]{4})*', '', content)
-        # 移除未解码的数字乱码 (单个数字或短数字串)
-        content = re.sub(r'\b\d{4,}\b', '', content)
-        if len(content) == old_len:
-            break
+    # 移除Unicode编码错误乱码 —— 只清明确的编码残渣:
+    # 1. 十六进制Unicode转义序列 (如 x6700;x65b0;...格式)
+    # 2. 65000-65535 区间的未解码裸码点数字 (如 65294); 十进制实体由下方 html.unescape 正确解码
+    # 绝不无条件删 4 位数字或普通数字串 (保护 1984/2024/2026 年份与金额)。
+    content = re.sub(r'x[0-9a-fA-F]{4}(?:;x[0-9a-fA-F]{4})*', '', content)
+    content = re.sub(
+        r'\b(?:65[0-4]\d{2}|655[0-2]\d|6553[0-5])\b', '', content)
 
     # 移除反爬干扰串: 部分站点 (如 siteAK) 会在正文中随机插入
     # "字母+数字"混合短串作为水印 (如汉字中间插入"0N"干扰串)。
@@ -612,6 +704,8 @@ def 清洗(content, site_url=None) -> tuple:
     }
     for entity, char in html_entities.items():
         content = content.replace(f'&{entity};', char)
+    # 标准库兜底解码其余实体 (&eacute; / &iuml; / &#8217; 等)
+    content = html.unescape(content)
 
     # 清洗统计 (2026-09-29 可观测性): 各删除类型的行数累计,
     # 函数末尾经 contextvar 供 _fetch_with_qc 附加进质检报告 + 发布事件
@@ -621,7 +715,7 @@ def 清洗(content, site_url=None) -> tuple:
     # 替换计数、不是行, **不计入删除行分子** (内容质检器.判定过度清洗)。
     清洗统计 = {'关键词行': 0, '推广行': 0, '过短行': 0,
                 '符号行': 0, '广告行': 0, '附言行': 0, '标题残片': 0,
-                '水印': 0, '原始行数': 0}
+                '水印': 0, '原始行数': 0, '语种': _实际语种}
 
     # 移除站点内嵌水印 (段落内部/段尾, 非整行): 连同前后空白一起删,
     # 保证 "句号。 W<水印串> 新段落" 清洗后自然衔接为 "句号。 新段落"
@@ -657,6 +751,9 @@ def 清洗(content, site_url=None) -> tuple:
     else:
         _site_rules = {'关键词': [], '正则': []}
     filter_keywords = list(_CONTENT_FILTER_KEYWORDS) + list(_site_rules['关键词'])
+    if _英文模式:
+        # 英文正文讨论 copyright 不应被纯子串误杀, 改由 _是英文版权行 判形态
+        filter_keywords = [k for k in filter_keywords if k != 'Copyright']
     _额外广告正则 = tuple(_site_rules['正则'])
 
     # 修复常见编码错误字符（Base64 解码后可能出现的乱码）
@@ -688,12 +785,13 @@ def 清洗(content, site_url=None) -> tuple:
         '参杂': '掺杂',
         '梳理台': '流理台',
     }
-    for wrong, correct in encoding_fixes.items():
-        content = content.replace(wrong, correct)
-    # 需上下文保护的修正 (2026-11-01): 同形合法词靠守卫正则避开, 见模块级
-    # _ENCODING_FIX_PATTERNS 的注释 (尤其「觉的」为什么不做)。
-    for _pat, _to in _ENCODING_FIX_PATTERNS:
-        content = _pat.sub(_to, content)
+    if not _英文模式:
+        for wrong, correct in encoding_fixes.items():
+            content = content.replace(wrong, correct)
+        # 需上下文保护的修正 (2026-11-01): 同形合法词靠守卫正则避开, 见模块级
+        # _ENCODING_FIX_PATTERNS 的注释 (尤其「觉的」为什么不做)。
+        for _pat, _to in _ENCODING_FIX_PATTERNS:
+            content = _pat.sub(_to, content)
 
     # 移除页码标记, 如 （第1页）/(第2页), 防止混入正文
     content = re.sub(r'[（(]\s*第\d+页\s*[)）]', '', content)
@@ -712,8 +810,9 @@ def 清洗(content, site_url=None) -> tuple:
         if not stripped_line:
             continue
 
-        # 跳过包含过滤关键词的行
-        if any(keyword in stripped_line for keyword in filter_keywords):
+        # 跳过包含过滤关键词的行 (英文版权页脚按声明形态精确判定)
+        if ((_英文模式 and _是英文版权行(stripped_line))
+                or any(keyword in stripped_line for keyword in filter_keywords)):
             清洗统计['关键词行'] += 1
             _删除样本.append((stripped_line, '关键词行'))
             continue
@@ -721,34 +820,44 @@ def 清洗(content, site_url=None) -> tuple:
         # URL/邮箱处理 (2026-09-29 改为行内剥离): 旧行为整行删除会误杀
         # "他打开 https://xxx 看了眼新闻" 这类正文行。
         # 新行为: 仅当行内确有 URL/邮箱特征时才剥离; 剥离后剩余中文字
-        # >=10 视为正文行保留, 否则视为纯推广行删除。
+        # >=10 视为正文行保留, 否则视为纯推广行删除; 英文模式下剩余英文
+        # 字母 >=20 或英文词 >=4 同样视为含链接的正文行保留。
         # ⚠ 必须先判特征再剥离: 无条件 sub+strip 会剥掉无 URL 行的句尾
         # 标点, 并使短行合并的"完整句"判断失效 (回归实测教训)。
         if ('http://' in stripped_line or 'https://' in stripped_line
                 or 'www.' in stripped_line or '@' in stripped_line):
             _url_residual = _行内URL_RE.sub('', stripped_line)
             _url_cn = sum('\u4e00' <= c <= '\u9fff' for c in _url_residual)
-            if _url_cn < 10:
+            _url_en_keep = (_英文模式 and (
+                sum(1 for c in _url_residual if 'a' <= c.lower() <= 'z') >= 20
+                or len(re.findall(r'[A-Za-z]+', _url_residual)) >= 4))
+            if _url_cn < 10 and not _url_en_keep:
                 清洗统计['推广行'] += 1
                 _删除样本.append((stripped_line, '推广行'))
                 continue
             stripped_line = _url_residual.strip()   # 只剥空白, 句尾标点不动
 
-        # 跳过过短的行（可能是导航或广告）
-        if len(stripped_line) < 5:
+        # 跳过过短的行（可能是导航或广告）; 保护带引号/语调的有效短对话
+        if len(stripped_line) < 5 and not _是有效短对话(stripped_line):
             清洗统计['过短行'] += 1
             _删除样本.append((stripped_line, '过短行'))
             continue
 
-        # 跳过主要是符号的行
-        symbol_count = sum(1 for c in stripped_line if not c.isalnum() and not c.isspace() and not '\u4e00' <= c <= '\u9fff')
-        if symbol_count > len(stripped_line) * 0.5:
-            清洗统计['符号行'] += 1
-            _删除样本.append((stripped_line, '符号行'))
-            continue
+        # 跳过主要是符号的行 (有效短对话与英文正常标点不算异常符号)
+        if not _是有效短对话(stripped_line):
+            symbol_count = sum(
+                1 for c in stripped_line
+                if not c.isalnum() and not c.isspace()
+                and not '\u4e00' <= c <= '\u9fff'
+                and not (_英文模式 and c in _英文正常标点))
+            if symbol_count > len(stripped_line) * 0.5:
+                清洗统计['符号行'] += 1
+                _删除样本.append((stripped_line, '符号行'))
+                continue
 
         # 通用广告行特征检测 (基于内容特征, 不依赖具体书名/站点名)
-        if _is_ad_line(stripped_line, _额外广告正则):
+        if (_英文行是否广告(stripped_line, _额外广告正则) if _英文模式
+                else _is_ad_line(stripped_line, _额外广告正则)):
             清洗统计['广告行'] += 1
             _删除样本.append((stripped_line, '广告行'))
             continue
@@ -773,7 +882,11 @@ def 清洗(content, site_url=None) -> tuple:
     # siteAA/siteY 等站点的 <p> 标签可能因分段不一致产生短行,
     # 这些短行既非对话引语 (不以中文/英文引号开头) 也非独立段落,
     # 应合并到上一段, 使正文段落完整、连贯。
-    _段末终结标点 = ('。', '！', '？', '…', '”', '』', '」', '!', '?')
+    if _英文模式:
+        _段末终结标点 = ('。', '！', '？', '…', '”', '』', '」', '!', '?',
+                         '.', '"', "'", '’', '‘', ')', ']')
+    else:
+        _段末终结标点 = ('。', '！', '？', '…', '”', '』', '」', '!', '?')
     merged_lines = []
     for line in filtered_lines:
         if not line:
@@ -785,9 +898,9 @@ def 清洗(content, site_url=None) -> tuple:
         if merged_lines and not is_paragraph_start and len(line) < 35:
             上一行 = merged_lines[-1]
             if not 上一行.endswith(_段末终结标点):
-                # 上一行是半句 (逗号/无标点收尾) → 续接; 中文直接拼接
-                # 不加空格 (宁过拆勿粘连: 过拆可由导出排版/离线工具兜底, 粘连不可逆)
-                merged_lines[-1] = 上一行 + line
+                # 上一行是半句 (逗号/无标点收尾) → 续接; 中文直接拼接,
+                # 英文用单空格拼接防单词粘连 (中文粘连不可逆的旧约定仅用于中文)。
+                merged_lines[-1] = (上一行 + ' ' + line) if _英文模式 else (上一行 + line)
             else:
                 # 上一行已完整成句 → 短行另起一段, 不粘连 (分段丢失根因④)
                 merged_lines.append(line)
@@ -814,24 +927,26 @@ def 清洗(content, site_url=None) -> tuple:
     cleaned_content = cleaned_content.replace('\u3000', '')
     # 2. 行内连续空格压缩为单空格
     cleaned_content = re.sub(r' {2,}', ' ', cleaned_content)
-    # 3. 逗号句号连排 ",。" / "，。" → "。" (站点拼接残渣)
-    cleaned_content = re.sub(r'[，,]+[。.]', '。', cleaned_content)
+    # 3-10 中文排版规范化 (英文模式跳过: 保护 ... / !? / ?! / 半角逗号与行首尾 , ; :)
+    if not _英文模式:
+        # 3. 逗号句号连排 ",。" / "，。" → "。" (站点拼接残渣)
+        cleaned_content = re.sub(r'[，,]+[。.]', '。', cleaned_content)
+        # 6. 全角逗号句号之间不加空格
+        cleaned_content = cleaned_content.replace('，。', '。').replace('，！', '！').replace('，？', '？')
+        # 7. 半角标点转全角 (中文语境)
+        cleaned_content = cleaned_content.replace(',。', '，').replace('，,', '，')
+        cleaned_content = cleaned_content.replace('!?','！').replace('?!','？').replace('??','？')
+        # 9. 段首多余标点清理 (逐行): 行首的逗号/句号/分号等残留
+        cleaned_content = re.sub(r'^[，,；;：:]+', '', cleaned_content, flags=re.M)
+        # 10. 段尾"连接性"标点清理 (逐行): 只删逗号/分号/冒号等，
+        #     保留句号/感叹号/问号 (有语义的结束标点不删)
+        cleaned_content = re.sub(r'[，,；;：:]+$', '', cleaned_content, flags=re.M)
     # 4. 重复标点压缩：4 个以上连续感叹/问号/句号 → 保留 2 个 (保留强调语气，去掉刷屏冗余)
     cleaned_content = re.sub(r'([！？。])\1{3,}', r'\1\1', cleaned_content)
     # 5. 段内行尾残留的章节号/页码 (如行尾 "第 3 页" 残留) 清理
     cleaned_content = re.sub(r'(?<=[\u4e00-\u9fff])第\d+页\s*$', '', cleaned_content, flags=re.M)
-    # 6. 全角逗号句号之间不加空格
-    cleaned_content = cleaned_content.replace('，。', '。').replace('，！', '！').replace('，？', '？')
-    # 7. 半角标点转全角 (中文语境)
-    cleaned_content = cleaned_content.replace(',。', '，').replace('，,', '，')
-    cleaned_content = cleaned_content.replace('!?','！').replace('?!','？').replace('??','？')
     # 8. 括号内无内容清理
     cleaned_content = re.sub(r'[（\(]\s*[）\)]', '', cleaned_content)
-    # 9. 段首多余标点清理 (逐行): 行首的逗号/句号/分号等残留
-    cleaned_content = re.sub(r'^[，,；;：:]+', '', cleaned_content, flags=re.M)
-    # 10. 段尾"连接性"标点清理 (逐行): 只删逗号/分号/冒号等，
-    #     保留句号/感叹号/问号 (有语义的结束标点不删)
-    cleaned_content = re.sub(r'[，,；;：:]+$', '', cleaned_content, flags=re.M)
     # 11. 行首 markdown 标记清理 (P2-6): 正文残留的 "## xxx" 若未处理,
     #     会让 _count_written_chapters 的 "## " 前缀计数虚增, 续传跳章。
     #     章节标题由调用方以 "## {title}" 写出(不经过本函数), 故此处去前缀
@@ -862,3 +977,171 @@ def 清洗(content, site_url=None) -> tuple:
     # P3: 统计随返回值交回爬虫壳层 (contextvar 设置 + '清洗' 事件发布
     # 留在 爬虫.clean_content —— 编排职责; 本函数保持纯计算)
     return cleaned_content.strip(), 清洗统计
+
+
+# ================================================================
+# 书级跨章高频网站噪声自动剥离 (T1.4, 纯函数)
+# ================================================================
+
+_噪声装饰空白_RE = re.compile(r'[\s【】\[\]()（）★☆※—\-=~～]+')
+_噪声连续数字_RE = re.compile(r'\d+')
+
+_噪声推广特征词 = (
+    'http', 'www.', '.com', '.net', '.org', '收藏', '书架', '更新',
+    '地址', '域名', '最新章节', 'read at', 'chapter', 'patreon', 'website',
+)
+
+_噪声位置顺序 = ('首段', '尾段', '段中')
+
+
+def _规范化噪声指纹(段: str) -> str:
+    """段落噪声指纹: 去全部空白与常见装饰符号, 连续数字归一化为 #。
+
+    数字归一化用于吸收"第123章请收藏xxx"这类随章号变化的模板广告。
+    """
+    if not 段:
+        return ''
+    s = _噪声装饰空白_RE.sub('', str(段))
+    return _噪声连续数字_RE.sub('#', s)
+
+
+def _提取章文本(项) -> str:
+    if isinstance(项, dict):
+        v = 项.get('content') or 项.get('正文') or ''
+        return v if isinstance(v, str) else str(v)
+    return 项 if isinstance(项, str) else ''
+
+
+def _拆章段落(正文: str) -> list:
+    return [p.strip() for p in re.split(r'\n+', str(正文 or '')) if p.strip()]
+
+
+def _是对话保护段(段: str) -> bool:
+    """对话护栏: 以对话引号开头或含成对对话引号, 且不含网址/推广词的段落
+    绝不当噪声候选 (保护跨章高频出现的正常短对白, 如 “嗯。” / "Wait.")。"""
+    s = (段 or '').strip()
+    if not s:
+        return False
+    开头引号 = s.startswith(('“', '「', '『', '"'))
+    成对引号 = (('“' in s and '”' in s) or ('「' in s and '」' in s)
+                or ('『' in s and '』' in s) or s.count('"') >= 2)
+    if not (开头引号 or 成对引号):
+        return False
+    low = s.lower()
+    return not any(w in low for w in _噪声推广特征词)
+
+
+def _是噪声候选段(段: str) -> bool:
+    return bool(段) and len(段) <= 160 and not _是对话保护段(段)
+
+
+def 检测跨章高频噪声(章节列表, 最小章数: int = 6, 占比阈值: float = 0.15,
+                    最小出现章数: int = 3) -> dict:
+    """扫描一本书的各章, 找出跨章高频复现的段落模板 (站名水印/首尾推广)。
+
+    Args:
+        章节列表: list[str] 或 list[dict] (取 content / 正文 字段)
+        最小章数: 有效非空章数低于此值直接跳过, 不产出模板
+        占比阈值: 命中指纹的章数占有效章数比例门槛
+        最小出现章数: 命中章数绝对下限 (与比例门槛取较大者)
+
+    Returns:
+        {'模板表': {指纹: {'样例', '命中章数', '命中率', '位置'}}, '有效章数': n}
+    """
+    项列表 = list(章节列表 or [])
+    有效文本 = [t for t in (_提取章文本(x) for x in 项列表) if t and t.strip()]
+    n = len(有效文本)
+    if n < 最小章数:
+        return {'模板表': {}, '有效章数': n}
+
+    统计 = {}
+    for t in 有效文本:
+        paras = _拆章段落(t)
+        本章位置 = {}
+        for idx, 段 in enumerate(paras):
+            if not _是噪声候选段(段):
+                continue
+            fp = _规范化噪声指纹(段)
+            if not fp:
+                continue
+            if idx == 0:
+                pos = '首段'
+            elif idx == len(paras) - 1:
+                pos = '尾段'
+            else:
+                pos = '段中'
+            本章位置.setdefault(fp, set()).add(pos)
+            if fp not in 统计:
+                统计[fp] = {'样例': 段, '命中章数': 0,
+                            '位置计数': {'首段': 0, '尾段': 0, '段中': 0}}
+        # 按章节去重: 同一指纹在一章内无论出现几次只计 1 个命中章
+        for fp, pos_set in 本章位置.items():
+            统计[fp]['命中章数'] += 1
+            for pos in pos_set:
+                统计[fp]['位置计数'][pos] += 1
+
+    门槛 = max(最小出现章数, math.ceil(n * 占比阈值))
+    模板表 = {}
+    for fp, info in 统计.items():
+        if info['命中章数'] < 门槛:
+            continue
+        位置计数 = info['位置计数']
+        位置 = max(_噪声位置顺序, key=lambda k: 位置计数.get(k, 0))
+        模板表[fp] = {
+            '样例': info['样例'],
+            '命中章数': info['命中章数'],
+            '命中率': round(info['命中章数'] / n, 4),
+            '位置': 位置,
+        }
+    return {'模板表': 模板表, '有效章数': n}
+
+
+def 跨章去噪(章节正文列表, 最小章数: int = 6, 占比阈值: float = 0.15,
+             最小出现章数: int = 3) -> tuple:
+    """按跨章高频噪声模板剥离各章对应段落, 重拼为 \\n\\n。
+
+    Returns:
+        (清洗后正文列表: list[str], 去噪账单: dict) —— 未命中模板或章数不足时
+        原样返回文本, 账单各项为 0。
+    """
+    项列表 = list(章节正文列表 or [])
+    原文本列表 = [_提取章文本(x) for x in 项列表]
+    检测 = 检测跨章高频噪声(项列表, 最小章数=最小章数, 占比阈值=占比阈值,
+                         最小出现章数=最小出现章数)
+    模板表 = 检测.get('模板表') or {}
+    有效章数 = int(检测.get('有效章数', 0) or 0)
+    if not 模板表:
+        账单 = {'有效章数': 有效章数, '命中模板数': 0,
+                '累计剥离段数': 0, '模板明细': []}
+        return list(原文本列表), 账单
+
+    累计剥离 = 0
+    输出 = []
+    for raw in 原文本列表:
+        paras = _拆章段落(raw)
+        kept = []
+        本章删 = 0
+        for 段 in paras:
+            fp = _规范化噪声指纹(段)
+            if fp and fp in 模板表 and _是噪声候选段(段):
+                本章删 += 1
+            else:
+                kept.append(段)
+        if 本章删:
+            累计剥离 += 本章删
+            输出.append('\n\n'.join(kept))
+        else:
+            输出.append(raw)
+
+    明细 = sorted(
+        ({'样例': v['样例'], '命中章数': v['命中章数'],
+          '命中率': v['命中率'], '位置': v['位置']}
+         for v in 模板表.values()),
+        key=lambda d: (-d['命中章数'], d['样例']))
+    账单 = {
+        '有效章数': 有效章数,
+        '命中模板数': len(模板表),
+        '累计剥离段数': 累计剥离,
+        '模板明细': 明细,
+    }
+    return 输出, 账单

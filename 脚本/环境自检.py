@@ -73,20 +73,56 @@ def 检查私有资产():
             '跑：脚本/多机初始化.py --私有远端 <私有仓URL>（或已有仓时直接 脚本/多机同步.py）')
 
 
+def _跑git(私有仓路径, 参数):
+    """只读执行 git --git-dir=<私有仓路径> <参数>，返回 CompletedProcess。"""
+    return subprocess.run(['git', f'--git-dir={私有仓路径}', *参数],
+                          capture_output=True, text=True,
+                          encoding='utf-8', errors='replace')
+
+
+def _解析落后数(私有仓路径):
+    """先查 HEAD..@{u}，失败回退 HEAD..origin/main；都失败返回 None（不假报 0）。"""
+    for 引用 in ('HEAD..@{u}', 'HEAD..origin/main'):
+        结果 = _跑git(私有仓路径, ['rev-list', '--count', 引用])
+        文本 = 结果.stdout.strip()
+        if 结果.returncode == 0 and 文本.isdigit():
+            return int(文本)
+    return None
+
+
 def 检查私有仓():
     if not 私有仓.is_dir():
         记(False, f'私有仓: 不存在（{私有仓.name}）', '首次需 脚本/多机初始化.py')
         return
-    远端 = subprocess.run(['git', f'--git-dir={私有仓}', 'remote'], capture_output=True,
-                       text=True, encoding='utf-8', errors='replace').stdout.strip()
-    if not 远端:
+    远端结果 = _跑git(私有仓, ['remote'])
+    if 远端结果.returncode != 0 or not 远端结果.stdout.strip():
         记(False, '私有仓: 无远端', '按初始化脚本提示 add remote，或重跑带 --私有远端')
         return
-    落后 = subprocess.run(['git', f'--git-dir={私有仓}', f'--work-tree={根}',
-                        'rev-list', '--count', 'HEAD..@{u}'], capture_output=True,
-                       text=True, encoding='utf-8', errors='replace').stdout.strip()
-    记(True, f'私有仓: 远端已配，落后 {落后 or "0"} 个提交',
-        '若有落后：脚本/多机同步.py')
+
+    落后 = _解析落后数(私有仓)
+    if 落后 is None:
+        状态, 文本, 建议 = (
+            False,
+            '私有仓: 远端已配，但缺少远程追踪引用（尚未 fetch 同步）',
+            '跑：脚本/多机同步.py（或对该仓执行 git fetch）',
+        )
+    elif 落后 > 0:
+        状态, 文本, 建议 = (
+            False,
+            f'私有仓: 远端已配，落后 {落后} 个提交（基于本地缓存）',
+            '跑：脚本/多机同步.py',
+        )
+    else:
+        状态, 文本, 建议 = (
+            True,
+            '私有仓: 远端已配，落后 0 个提交（基于本地最近 fetch 缓存）',
+            '如需核对远端最新：脚本/多机同步.py',
+        )
+
+    旧名结果 = _跑git(私有仓, ['remote', 'get-url', 'origin'])
+    if 旧名结果.returncode == 0 and 'book-crawler-private' in 旧名结果.stdout:
+        建议 += '；提示：远端 URL 仍是旧名 book-crawler-private，可改指向 shijuan-private.git'
+    记(状态, 文本, 建议)
 
 
 def 判定形态():

@@ -19,6 +19,7 @@
 """
 
 import re
+import string
 from dataclasses import dataclass, field
 from typing import List, Dict
 
@@ -60,9 +61,19 @@ _PUNCT_CHARS = ('，。！？；：、…—·,!?;:~()（）[]【】《》.-'
                 '\u201c\u201d\u2018\u2019"' "'")
 _标点_RE = re.compile('[' + re.escape(_PUNCT_CHARS) + ']')
 # 连续异常符号串 (4 个以上非常见字符, 视为乱码噪声)
+# 白名单补充拉丁扩展字母 (\u00c0-\u024f) 与英文 en-dash (\u2013):
+# 避免 café / naïve / résumé / – 被当成连续异常符号串; 纯中文样本无此类字符,
+# 统计结果与 Rust 中文口径完全不变 (Rust 分支也仅在中文路径调用)。
 _连续异常串_RE = re.compile(
-    '[^\\u4e00-\\u9fff\\u3400-\\u4dbfa-zA-Z0-9\\s' +
+    '[^\\u4e00-\\u9fff\\u3400-\\u4dbfa-zA-Z0-9\\s\\u00c0-\\u024f\\u2013' +
     re.escape(_PUNCT_CHARS) + ']{4,}')
+
+# 英文质检专用正则与参数
+_拉丁字母_RE = re.compile(r'[A-Za-z\u00c0-\u024f]')
+_英文词_RE = re.compile(r'[A-Za-z\u00c0-\u024f]+')
+_英文常规字符_RE = re.compile(
+    '[A-Za-z\\u00c0-\\u024f \\t\\r\\n' +
+    re.escape(string.punctuation + '‘’“”–—…') + ']')
 
 
 @dataclass
@@ -85,6 +96,12 @@ class 质检报告:
     # 同样**只告警不改判**: 默认关闭, 仅质检未通过且用户显式启用时才送 LLM
     # 判定"乱码/广告/正文" (见 LLM质检.py); 结论仅供人工复核, 不影响得分/有效。
     LLM建议: str = ''
+    # 本次质检采用的评分语种 ('zh' / 'en'), 默认 'zh' 向后兼容旧报告。
+    语种: str = 'zh'
+    # Phase 2 溯源字段: 供随书质检报告与未来 Web UI 精确指向原章链接并区分硬失败/软警告
+    章序号: int = 0
+    章节URL: str = ''
+    已置空: bool = False
 
     def 摘要(self) -> str:
         """一行式摘要 (用于日志/汇总报告)"""
@@ -97,16 +114,23 @@ class 质检报告:
 class 内容质检器:
     """章节正文语义质检 (无状态, 线程安全)"""
 
-    def 质检(self, text: str, 章节标题: str = '') -> 质检报告:
+    def 质检(self, text: str, 章节标题: str = '', 语种: str = 'auto') -> 质检报告:
         """对清洗后的正文做五维评分。
 
         Args:
             text: 清洗后的章节正文
             章节标题: 章节名 (仅用于报告展示)
+            语种: 'auto' (默认按文本特征严格判定, 短英文/盾页仍走中文口径判无效)
+                  / 'zh' (强制中文口径) / 'en' (强制英文口径)
 
         Returns:
             质检报告
         """
+        if self._是否按英文质检(text, 语种):
+            # 英文路径彻底绕开旧 rust_core.pyd (旧 Rust 镜像只认中文占比),
+            # 纯 Python 英文五维评分保证无双轨漂移。
+            return self._质检_英文(text, 章节标题)
+
         报告 = 质检报告(章节=章节标题 or '未命名章节')
         # Rust 加速路径: 返回字段与纯 Python 完全一致; 异常/缺失时回退
         if _RUST_质检可用:
@@ -241,6 +265,130 @@ class 内容质检器:
         if 标点密度上限 < 密度 <= 0.40:
             return round(权重_标点密度 * 0.5, 1)
         return 0.0
+
+    # ------------------------------------------------------------------
+    # 英文质检通道 (Phase 1 切片 D / T1.5)
+    # ------------------------------------------------------------------
+    def _是否按英文质检(self, text: str, 语种: str) -> bool:
+        """是否走英文评分通道。
+
+        auto 下必须同时满足: CJK<8%、拉丁字母≥45%、英文词数≥50、英文句末标点≥2,
+        且非明显 HTML/JS/404/盾页 —— 防止短英文或拦截页误入英文通道被当正文放行。
+        """
+        if 语种 == 'en':
+            return True
+        if 语种 != 'auto':
+            return False
+        if not text or not text.strip():
+            return False
+        总字符 = len(text)
+        cjk占比 = len(_CJK_RE.findall(text)) / 总字符
+        拉丁占比 = len(_拉丁字母_RE.findall(text)) / 总字符
+        词数 = len(_英文词_RE.findall(text))
+        句末标点数 = sum(text.count(ch) for ch in '.!?')
+        if not (cjk占比 < 0.08 and 拉丁占比 >= 0.45
+                and 词数 >= 50 and 句末标点数 >= 2):
+            return False
+        return not self._像英文拦截页(text)
+
+    def _代码特征密集(self, text: str) -> bool:
+        """HTML/JS 代码特征是否密集 (避免误伤正文里偶发的花括号或单词 var)。"""
+        if not text:
+            return False
+        low = text.lower()
+        if any(k in low for k in ('<html', '<script', '<!doctype', '<body', '</div>')):
+            return True
+        js特征 = ('function(', 'window.', 'document.', 'var ', 'const ',
+                  'let ', '=>', 'eval(')
+        命中 = sum(low.count(k) for k in js特征)
+        花括号 = text.count('{') + text.count('}')
+        return (命中 >= 3 or (命中 >= 1 and 花括号 >= 6)
+                or (花括号 >= 10 and 花括号 / max(1, len(text)) > 0.03))
+
+    def _像英文拦截页(self, text: str) -> bool:
+        """明显报错页/盾页/代码页特征 (在英文正文评分通道中视为硬伤保护)。"""
+        if not text:
+            return False
+        low = text.lower()
+        if any(k in low for k in (
+                'error 404', '404 not found', 'enable javascript',
+                'checking your browser', 'verify you are human',
+                'attention required', 'just a moment...')):
+            return True
+        if 'window.location' in low or 'function(' in low:
+            return True
+        return self._代码特征密集(text)
+
+    def _统计_英文(self, text: str) -> Dict:
+        统计 = self._统计(text)
+        总字符 = len(text)
+        统计['英文词数'] = len(_英文词_RE.findall(text))
+        统计['英文占比'] = (len(_英文常规字符_RE.findall(text)) / 总字符) if 总字符 else 0.0
+        return 统计
+
+    def _评分_英文长度(self, 统计: Dict) -> float:
+        词 = 统计['英文词数']
+        字 = 统计['净字符数']
+        if 词 >= 250 or 字 >= 1200:
+            return float(权重_长度)
+        if 词 >= 80 or 字 >= 400:
+            比例 = max((词 - 80) / (250 - 80), (字 - 400) / (1200 - 400))
+            return round(权重_长度 * min(1.0, max(0.0, 比例)), 1)
+        return 0.0
+
+    def _评分_英文占比(self, 统计: Dict) -> float:
+        占比 = 统计['英文占比']
+        if 占比 >= 0.75:
+            return float(权重_中文占比)
+        if 占比 >= 0.45:
+            return round(权重_中文占比 * (占比 - 0.45) / (0.75 - 0.45), 1)
+        return 0.0
+
+    def _评分_英文标点密度(self, 统计: Dict) -> float:
+        密度 = 统计['标点密度']
+        if 0.01 <= 密度 <= 0.25:
+            return float(权重_标点密度)
+        if 0.004 <= 密度 < 0.01 or 0.25 < 密度 <= 0.40:
+            return round(权重_标点密度 * 0.5, 1)
+        return 0.0
+
+    def _质检_英文(self, text: str, 章节标题: str) -> 质检报告:
+        """纯 Python 英文五维评分 (不走 Rust, 权重合计与中文一致 100 分)。"""
+        报告 = 质检报告(章节=章节标题 or '未命名章节', 语种='en')
+        if not text or not text.strip():
+            统计 = self._空统计()
+            统计.update({'英文词数': 0, '英文占比': 0.0})
+            报告.统计 = 统计
+            报告.原因.append('正文为空')
+            return 报告
+
+        统计 = self._统计_英文(text)
+        报告.统计 = 统计
+
+        得分长度 = self._评分_英文长度(统计)
+        得分占比 = self._评分_英文占比(统计)
+        得分乱码 = self._评分_乱码率(统计)
+        得分重复 = self._评分_重复率(统计)
+        得分标点 = self._评分_英文标点密度(统计)
+
+        报告.得分 = round(得分长度 + 得分占比 + 得分乱码 + 得分重复 + 得分标点, 1)
+
+        if 统计['乱码率'] > 硬伤_乱码率:
+            报告.原因.append(f"乱码率{统计['乱码率']*100:.0f}%>{硬伤_乱码率*100:.0f}%")
+        if 统计['英文占比'] < 0.45:
+            报告.原因.append(f"英文占比{统计['英文占比']*100:.0f}%<45%")
+        if self._像英文拦截页(text):
+            报告.原因.append('疑似代码/盾页或报错页')
+
+        if 得分长度 == 0 and not 报告.原因:
+            报告.原因.append(f"长度不足({统计['英文词数']}词/{统计['净字符数']}字符)")
+        if 得分重复 == 0:
+            报告.原因.append(f"重复率{统计['重复率']*100:.0f}%")
+        if 得分标点 == 0:
+            报告.原因.append(f"标点密度{统计['标点密度']*100:.1f}%")
+
+        报告.有效 = (报告.得分 >= 阈值_及格总分 and not 报告.原因)
+        return 报告
 
 
 # 模块级单例

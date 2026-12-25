@@ -151,7 +151,8 @@ class Test输出一致性自检(unittest.TestCase):
 class Test质检报告接受一致性告警(unittest.TestCase):
 
     def test_一致性问题会写进报告(self):
-        """有告警时必须落进 `.质检报告.txt`, 不能只在内存里过一遍。"""
+        """有告警时必须原子落盘进 `.质检报告.md` 与 `.json`, 不能只在内存里过一遍。"""
+        import json
         with tempfile.TemporaryDirectory(prefix='nc_report_') as d:
             替身 = types.SimpleNamespace(
                 _质检记录=[], _反爬统计={}, _限频最大退避=0, _引擎统计={},
@@ -160,10 +161,45 @@ class Test质检报告接受一致性告警(unittest.TestCase):
             Path(out).write_text('## 第1章\n\n正文\n', encoding='utf-8')
             摘要 = C.NovelSpider._生成质检汇总报告(
                 替身, out, 1, [], 一致性问题=['疑似缺头: 缺第 1 部分'])
-            报告 = Path(out + '.质检报告.txt').read_text(encoding='utf-8')
+            md_path = Path(os.path.join(d, '某书.质检报告.md'))
+            json_path = Path(os.path.join(d, '某书.质检报告.json'))
+            self.assertTrue(md_path.is_file())
+            self.assertTrue(json_path.is_file())
+            报告 = md_path.read_text(encoding='utf-8')
             self.assertIn('输出一致性告警', 报告)
             self.assertIn('疑似缺头', 报告)
+            数据 = json.loads(json_path.read_text(encoding='utf-8'))
+            self.assertIn('疑似缺头: 缺第 1 部分', 数据['一致性告警'])
             self.assertIsInstance(摘要, dict)
+
+    def test_英文编号族缺头断号重号与分卷豁免(self):
+        """Phase 2 (T2.3): 英文 Chapter N 检出缺头/断号/重号, 多卷独立编号不误报重号。"""
+        with tempfile.TemporaryDirectory(prefix='nc_en_cons_') as d:
+            替身 = types.SimpleNamespace(
+                _章节号族=C.NovelSpider._章节号族,
+                _英文卷前缀_RE=C.NovelSpider._英文卷前缀_RE,
+            )
+            p1 = Path(d) / 'en_gap.txt'
+            p1.write_text(
+                '## Chapter 2: Dawn\n\nText.\n'
+                '## Chapter 4: Mist\n\nText.\n'
+                '## Chapter 4: Duplicate\n\nText.\n',
+                encoding='utf-8',
+            )
+            告警 = C.NovelSpider._检查输出一致性(替身, str(p1), 'en_gap')
+            self.assertTrue(any('缺头' in x and 'Chapter' in x for x in 告警), 告警)
+            self.assertTrue(any('断号' in x and '3' in x for x in 告警), 告警)
+            self.assertTrue(any('重号' in x and '4' in x for x in 告警), 告警)
+
+            p2 = Path(d) / 'en_vols.txt'
+            p2.write_text(
+                '## Volume 1 Chapter 1: Start\n\nText.\n'
+                '## Volume 1 Chapter 2: Next\n\nText.\n'
+                '## Volume 2 Chapter 1: Reset\n\nText.\n',
+                encoding='utf-8',
+            )
+            告警2 = C.NovelSpider._检查输出一致性(替身, str(p2), 'en_vols')
+            self.assertEqual(告警2, [], f'多卷独立编号不应误报重号: {告警2}')
 
 
 class Test收尾汇总接线(unittest.TestCase):

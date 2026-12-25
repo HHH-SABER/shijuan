@@ -38,7 +38,61 @@ _卷前缀_RE = re.compile(
     r'(?:\s+[^\s第]{1,16})?)\s*[:：\-—·\s]+'
     r'(第[0-9一二三四五六七八九十百千万两]+[章回节].*)$'
 )
+# 英文分卷标记: Volume/Vol./Book/Part/Act/Arc + 阿拉伯数字或大写罗马数字, 以及独立 Side Stories。
+# 关键词大小写不敏感, 罗马数字保持大写以免误吞普通单词; 绝不把 Chapter 当作卷标。
+_英文卷标独立_RE = re.compile(
+    r'^(?:(?i:vol(?:ume)?\.?|book|part|act|arc)\s+(?:\d+|[IVXLCDM]+)(?=$|[\s:：\-—·]).*'
+    r'|(?i:side\s+stories)(?:\s*[:：\-—·].*)?)$'
+)
+_英文卷前缀_RE = re.compile(
+    r'^((?i:vol(?:ume)?\.?|book|part|act|arc)\s+(?:\d+|[IVXLCDM]+)'
+    r'(?:\s*[:：]\s*[^:：\-—·]+?)?)\s*(?:[\-—–·]\s*|\s+)'
+    r'(?i:chapter)\s+\d+.*$'
+)
 _封面图片后缀 = {'.jpg', '.jpeg', '.png', '.webp'}
+
+
+def _是独立卷标(title: str) -> bool:
+    return bool(_卷标独立_RE.match(title) or _英文卷标独立_RE.match(title))
+
+
+def _匹配卷前缀(title: str):
+    m = _卷前缀_RE.match(title) or _英文卷前缀_RE.match(title)
+    return m.group(1) if m else None
+
+
+def _检测书籍语种(书名, 章节列表, 指定语种='auto') -> str:
+    """判定导出语种: 'en' 或 'zh-CN' (显式传入的非 en 语种码按原样规范化返回)。"""
+    指定 = str(指定语种 or 'auto').strip()
+    if 指定.lower() != 'auto':
+        if 指定.lower().startswith('en'):
+            return 'en'
+        return 指定
+
+    样本片段 = [str(书名 or '')]
+    for _item in list(章节列表 or [])[:5]:
+        if isinstance(_item, (list, tuple)) and len(_item) >= 2:
+            if _item[1] and str(_item[1]).strip():
+                样本片段.append(str(_item[1]))
+    样本 = '\n'.join(样本片段)
+
+    try:
+        from 正文抽取 import 检测文本语种
+        return 'en' if 检测文本语种(样本) == 'en' else 'zh-CN'
+    except ImportError as _ie:
+        _log.debug(f'正文抽取模块不可用, 书籍语种检测走占比回退: {_ie}')
+    except Exception as _e:
+        _log.debug(f'裸 except 吞异常: {type(_e).__name__}: {_e} (书籍语种检测异常, 走占比回退)')
+
+    cn = sum(1 for ch in 样本 if '\u4e00' <= ch <= '\u9fff')
+    lat = sum(1 for ch in 样本 if 'a' <= ch.lower() <= 'z')
+    有效 = max(1, cn + lat)
+    cn占比, lat占比 = cn / 有效, lat / 有效
+    if cn == 0 and lat > 0:
+        return 'en'
+    if cn占比 < 0.08 and (lat >= 24 or lat占比 >= 0.45):
+        return 'en'
+    return 'zh-CN' if cn占比 >= lat占比 else 'en'
 
 
 def is_available() -> bool:
@@ -90,7 +144,7 @@ def 检测分卷(chapters):
     has_vol_marker = False
     for title, content in chapters:
         body_len = len(''.join(content.split()))
-        if _卷标独立_RE.match(title.strip()) and body_len < 20:
+        if _是独立卷标(title.strip()) and body_len < 20:
             if cur_buf:
                 groups_a.append((cur_vol, cur_buf))
                 cur_buf = []
@@ -108,9 +162,9 @@ def 检测分卷(chapters):
     distinct_vols = set()
     prefixed_count = 0
     for title, content in chapters:
-        m = _卷前缀_RE.match(title.strip())
-        if m:
-            vol = re.sub(r'\s+', ' ', m.group(1).strip())
+        vol_prefix = _匹配卷前缀(title.strip())
+        if vol_prefix:
+            vol = re.sub(r'\s+', ' ', vol_prefix.strip())
             distinct_vols.add(vol)
             prefixed_count += 1
             tagged.append((vol, (title, content)))
@@ -193,13 +247,36 @@ def _加载封面字体(size: int):
     return ImageFont.load_default()
 
 
+def _英文标题折行(title: str, max_chars: int = 22, max_lines: int = 4):
+    """按英文单词边界折行 (默认每行 22 字符, 最多 4 行); 仅超长单词按字符切段。"""
+    words = (title or '').split()
+    lines = []
+    cur = ''
+    for word in words:
+        chunks = [word[i:i + max_chars] for i in range(0, len(word), max_chars)]
+        for chunk in chunks:
+            if not cur:
+                cur = chunk
+            elif len(cur) + 1 + len(chunk) <= max_chars:
+                cur += ' ' + chunk
+            else:
+                lines.append(cur)
+                if len(lines) >= max_lines:
+                    return lines[:max_lines]
+                cur = chunk
+    if cur and len(lines) < max_lines:
+        lines.append(cur)
+    return lines
+
+
 def 生成默认封面(title: str, author: str = '', width: int = 600,
-             height: int = 860):
-    """用 Pillow 绘制简洁中文排版封面并返回 PNG 字节；PIL 不可用返回 None。"""
+             height: int = 860, language: str = 'zh-CN'):
+    """用 Pillow 绘制简洁排版封面并返回 PNG 字节；PIL 不可用返回 None。"""
     try:
         from PIL import Image, ImageDraw
     except Exception:
         return None
+    is_en = str(language or '').lower().startswith('en')
     img = Image.new('RGB', (width, height), (246, 241, 231))
     draw = ImageDraw.Draw(img)
     # 顶部深墨青饰条与双细线外框
@@ -213,18 +290,21 @@ def 生成默认封面(title: str, author: str = '', width: int = 600,
     sub_font = _加载封面字体(24)
     foot_font = _加载封面字体(18)
 
-    display_title = (title or '未命名作品').strip()
-    lines = []
-    cur = ''
-    for ch in display_title:
-        cur += ch
-        if len(cur) >= 9:
+    display_title = (title or ('Untitled' if is_en else '未命名作品')).strip()
+    if is_en:
+        lines = _英文标题折行(display_title)
+    else:
+        lines = []
+        cur = ''
+        for ch in display_title:
+            cur += ch
+            if len(cur) >= 9:
+                lines.append(cur)
+                cur = ''
+                if len(lines) >= 4:
+                    break
+        if cur and len(lines) < 4:
             lines.append(cur)
-            cur = ''
-            if len(lines) >= 4:
-                break
-    if cur and len(lines) < 4:
-        lines.append(cur)
 
     y = 260
     for ln in lines:
@@ -239,7 +319,7 @@ def 生成默认封面(title: str, author: str = '', width: int = 600,
         y += max(54, th + 18)
 
     if author:
-        auth_txt = f'著：{author.strip()}'
+        auth_txt = f'By {author.strip()}' if is_en else f'著：{author.strip()}'
         try:
             bbox = draw.textbbox((0, 0), auth_txt, font=sub_font)
             aw = bbox[2] - bbox[0]
@@ -248,7 +328,7 @@ def 生成默认封面(title: str, author: str = '', width: int = 600,
         draw.text((max(48, (width - aw) // 2), y + 24), auth_txt,
                   fill=(90, 96, 108), font=sub_font)
 
-    footer = '拾卷 · 离线典藏'
+    footer = 'Shijuan · E-Book Edition' if is_en else '拾卷 · 离线典藏'
     try:
         bbox = draw.textbbox((0, 0), footer, font=foot_font)
         fw = bbox[2] - bbox[0]
@@ -263,9 +343,28 @@ def 生成默认封面(title: str, author: str = '', width: int = 600,
 
 
 def _构建扉页html(title: str, author: str, chapter_count: int,
-               char_count: int, source_url: str = '') -> str:
+               char_count: int, source_url: str = '',
+               language: str = 'zh-CN') -> str:
     """生成可选扉页/来源声明 XHTML（jacket.xhtml）。"""
     ts = time.strftime('%Y-%m-%d %H:%M')
+    if str(language or '').lower().startswith('en'):
+        rows = [
+            f'<div class="jacket">',
+            f'<h1>{html.escape(title)}</h1>',
+            '<p class="meta">Shijuan · E-Book Edition</p>',
+        ]
+        if author:
+            rows.append(f'<p class="meta">By {html.escape(author)}</p>')
+        rows.append(f'<p class="meta">Chapters: {chapter_count} &nbsp;|&nbsp; '
+                    f'Length: approx. {char_count:,} characters</p>')
+        rows.append(f'<p class="meta">Exported: {html.escape(ts)}</p>')
+        if source_url:
+            rows.append(f'<p class="meta">Source: {html.escape(source_url)}</p>')
+        rows.append('<p class="notice">For personal offline reading only. '
+                    'Please support the original release.</p>')
+        rows.append('</div>')
+        return '\n'.join(rows)
+
     rows = [
         f'<div class="jacket">',
         f'<h1>{html.escape(title)}</h1>',
@@ -285,7 +384,7 @@ def txt_to_epub(txt_path: str, epub_path: str = None, title: str = '',
                 author: str = '', encoding: str = 'utf-8',
                 cover_path: str = None, auto_cover: bool = True,
                 source_url: str = '', include_jacket: bool = False,
-                volumes=None):
+                volumes=None, language: str = 'auto'):
     """把 txt 转成 EPUB, 返回生成的 .epub 路径; 失败返回 None
 
     Args:
@@ -294,10 +393,11 @@ def txt_to_epub(txt_path: str, epub_path: str = None, title: str = '',
         title: 书名 (None/空 = 取文件名)
         author: 作者 (可选)
         cover_path: 自定义封面图片路径 (.jpg/.jpeg/.png/.webp, 可选)
-        auto_cover: 无 cover_path 时自动生成中文排版封面 (create_page=False)
+        auto_cover: 无 cover_path 时自动生成排版封面 (create_page=False)
         source_url: 原始目录 URL (写入 <dc:source> 元数据及可选扉页)
         include_jacket: 是否生成独立扉页 jacket.xhtml
         volumes: 可选显式分卷 [(卷名, 起1基, 止1基), ...]；为空则自动检测
+        language: 指定语种 ('auto' 自动检测 / 'en' 英文 / 'zh-CN' 中文等)
     """
     if not _ebooklib_ok:
         _log.info("[epub] ebooklib 未安装, 跳过 EPUB 导出")
@@ -313,17 +413,21 @@ def txt_to_epub(txt_path: str, epub_path: str = None, title: str = '',
         epub_path = os.path.splitext(txt_path)[0] + '.epub'
     if not title:
         title = os.path.splitext(os.path.basename(txt_path))[0]
+    实际语种 = _检测书籍语种(title, chapters, language)
+    is_en = (实际语种 == 'en')
     tmp_path = str(epub_path) + ".tmp." + uuid.uuid4().hex
     try:
         book = epub.EpubBook()
         book.set_identifier(str(uuid.uuid4()))
         book.set_title(title)
-        book.set_language('zh-CN')
+        book.set_language(实际语种)
         if author:
             book.add_author(author)
         if source_url:
             book.add_metadata('DC', 'source', source_url)
-        book.add_metadata('DC', 'description', f'{title} — 由拾卷导出')
+        book.add_metadata('DC', 'description',
+                          f'{title} — Shijuan · E-Book Edition' if is_en
+                          else f'{title} — 由拾卷导出')
 
         # 封面：自定义封面优先，其次自动生成封面（均 create_page=False 保持文档项数稳定）
         cover_embedded = False
@@ -337,20 +441,35 @@ def txt_to_epub(txt_path: str, epub_path: str = None, title: str = '',
                 except OSError as ce:
                     _log.debug(f"[epub] 读取自定义封面失败，将回退自动封面: {ce}")
         if not cover_embedded and auto_cover:
-            png_bytes = 生成默认封面(title, author=author)
+            png_bytes = 生成默认封面(title, author=author, language=实际语种)
             if png_bytes:
                 book.set_cover('cover.png', png_bytes, create_page=False)
 
-        # 样式: 中文阅读排版 (段落缩进 / 行距 / 衬线字体 / 扉页样式)
-        css = ('@page { margin: 1.2em; }\n'
-               'body { font-family: serif, "Songti SC", "SimSun"; line-height: 1.75; }\n'
-               'h1 { font-size: 1.35em; text-align: center; margin: 1em 0 1.2em; '
-               'padding-bottom: 0.4em; border-bottom: 1px solid #d8d2c5; }\n'
-               'p { text-indent: 2em; margin: 0.4em 0; text-align: justify; }\n'
-               '.jacket { margin: 2em 1em; padding: 1.2em; border: 1px solid #d8d2c5; }\n'
-               '.jacket .meta { text-indent: 0; color: #555; margin: 0.5em 0; }\n'
-               '.jacket .notice { text-indent: 0; color: #777; font-size: 0.9em; '
-               'margin-top: 1.5em; }\n')
+        # 样式: 中文书维持首行缩进排版, 英文书用西文阅读器友好排版
+        if is_en:
+            css = ('@page { margin: 1.2em; }\n'
+                   'body { font-family: Georgia, "Times New Roman", '
+                   '"Palatino Linotype", serif; line-height: 1.65; }\n'
+                   'h1 { font-size: 1.35em; text-align: left; margin: 1em 0 1em; '
+                   'padding-bottom: 0.4em; border-bottom: 1px solid #d8d2c5; }\n'
+                   'p { text-indent: 0; margin-bottom: 0.8em; '
+                   'hyphens: auto; text-align: left; }\n'
+                   '.jacket { margin: 2em 1em; padding: 1.2em; '
+                   'border: 1px solid #d8d2c5; }\n'
+                   '.jacket .meta { text-indent: 0; color: #555; margin: 0.5em 0; '
+                   'hyphens: none; }\n'
+                   '.jacket .notice { text-indent: 0; color: #777; font-size: 0.9em; '
+                   'margin-top: 1.5em; hyphens: none; }\n')
+        else:
+            css = ('@page { margin: 1.2em; }\n'
+                   'body { font-family: serif, "Songti SC", "SimSun"; line-height: 1.75; }\n'
+                   'h1 { font-size: 1.35em; text-align: center; margin: 1em 0 1.2em; '
+                   'padding-bottom: 0.4em; border-bottom: 1px solid #d8d2c5; }\n'
+                   'p { text-indent: 2em; margin: 0.4em 0; text-align: justify; }\n'
+                   '.jacket { margin: 2em 1em; padding: 1.2em; border: 1px solid #d8d2c5; }\n'
+                   '.jacket .meta { text-indent: 0; color: #555; margin: 0.5em 0; }\n'
+                   '.jacket .notice { text-indent: 0; color: #777; font-size: 0.9em; '
+                   'margin-top: 1.5em; }\n')
         style = epub.EpubItem(uid='style', file_name='style/style.css',
                               media_type='text/css', content=css.encode('utf-8'))
         book.add_item(style)
@@ -369,7 +488,7 @@ def txt_to_epub(txt_path: str, epub_path: str = None, title: str = '',
                 chap_idx += 1
                 total_chars += len(''.join(ccontent.split()))
                 item = epub.EpubHtml(
-                    title=ctitle, file_name=f'chap_{chap_idx}.xhtml', lang='zh-CN')
+                    title=ctitle, file_name=f'chap_{chap_idx}.xhtml', lang=实际语种)
                 paras = ''.join(f'<p>{html.escape(p)}</p>' for p in _paragraphs(ccontent))
                 item.content = f'<h1>{html.escape(ctitle)}</h1>\n' + paras
                 item.add_item(style)
@@ -384,9 +503,11 @@ def txt_to_epub(txt_path: str, epub_path: str = None, title: str = '',
         jacket_item = None
         if include_jacket:
             jacket_item = epub.EpubHtml(
-                title='书籍信息', file_name='jacket.xhtml', lang='zh-CN')
+                title='Title Page' if is_en else '书籍信息',
+                file_name='jacket.xhtml', lang=实际语种)
             jacket_item.content = _构建扉页html(
-                title, author, len(all_items), total_chars, source_url=source_url)
+                title, author, len(all_items), total_chars,
+                source_url=source_url, language=实际语种)
             jacket_item.add_item(style)
             book.add_item(jacket_item)
             toc = [jacket_item] + toc
@@ -414,7 +535,7 @@ def txt_to_epub(txt_path: str, epub_path: str = None, title: str = '',
 
 def 导出单篇(txt_path: str, title: str = '', author: str = '',
          cover_path: str = None, source_url: str = '',
-         include_jacket: bool = False) -> str:
+         include_jacket: bool = False, language: str = 'auto') -> str:
     """单篇/单本 EPUB 手动导出入口 (2026-09-29, GUI 任务详情"导出 EPUB"按钮)。
 
     与全局 export_epub 开关 (抓完自动导) 互补: 允许对已完成书籍独立触发,
@@ -432,7 +553,7 @@ def 导出单篇(txt_path: str, title: str = '', author: str = '',
         raise RuntimeError('ebooklib 未安装, 无法导出 EPUB')
     epub_path = txt_to_epub(
         txt_path, title=title, author=author, cover_path=cover_path,
-        source_url=source_url, include_jacket=include_jacket)
+        source_url=source_url, include_jacket=include_jacket, language=language)
     if not epub_path:
         raise RuntimeError('EPUB 生成失败 (未解析到章节或写入失败, 详见日志)')
     return epub_path
