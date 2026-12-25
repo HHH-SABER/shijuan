@@ -238,6 +238,35 @@ def _is_waf_js_challenge(response) -> bool:
 
 挑战页通用标记 = ('@wafjs', 'Loading...', '/_guard/')
 
+_SPA_人机校验排除词 = (
+    'cf-turnstile', 'just a moment', 'verify you are human',
+    'challenges.cloudflare.com', 'hcaptcha', 'recaptcha',
+    '人机验证', '安全验证', '行为验证', '滑动验证', '点选验证',
+)
+_SPA_客户端渲染壳特征 = (
+    '__next_f', '__next_data__', '__nuxt__', 'id="__next"', 'data-reactroot',
+    '正在加载章节', '无法运行脚本', '启用 javascript', '启用javascript',
+    'enable javascript', 'javascript is required',
+)
+
+
+def _疑似SPA缺JS壳(html: str, extracted: str = '') -> bool:
+    """判断静态抓回的正文页是否为客户端 SPA/Next.js 无 JS 壳。
+
+    合规护栏: 命中 Cloudflare Turnstile / CAPTCHA / 人机验证页一律返回 False,
+    绝不用无头浏览器尝试绕过人机校验。
+    """
+    if len((extracted or '').strip()) >= 120:
+        return False
+    if not html or len(html) < 80:
+        return False
+    low = html.lower()
+    if any(m in low for m in _SPA_人机校验排除词):
+        return False
+    if any(m in low for m in _SPA_客户端渲染壳特征):
+        return True
+    return False
+
 
 # WAF 验证码页的传统标记 (站点专属历史遗留, 保留以兼容既有分支行为)
 验证码页_传统标记 = ('__wafcaptcha', '_waform', '访问频率太高')
@@ -1427,6 +1456,9 @@ class NovelSpider:
     def _solve_waf_js_challenge(self, url, max_wait: int = 12) -> bool:
         """用 Playwright 渲染解决 WAF JS 动态令牌挑战, 并把浏览器 cookie 回灌 requests session。
 
+        若默认继承 Windows 系统代理加载超时/报错 (如国内小说站经代理断流) 且未显式配置代理池,
+        自动切 `bypass_proxy=True` (--no-proxy-server) 直连重试一次并记住该域直连策略。
+
         Args:
             url: 被挑战拦截的 URL
             max_wait: 等待 JS 挑战完成的最长秒数
@@ -1439,66 +1471,223 @@ class NovelSpider:
         except Exception as e:
             _log.info(f"[反爬检测] Playwright 不可用: {e}")
             return False
-        driver = None
+
+        from urllib.parse import urlsplit
+        host = (urlsplit(url).netloc or '').lower()
+        direct_hosts = getattr(self, '_js_shield_direct_hosts', None)
+        if direct_hosts is None:
+            direct_hosts = set()
+            self._js_shield_direct_hosts = direct_hosts
+
+        # 挑战页"尚未解析完成"的标记: 通用标记 + **站点专属标记**(C9)
         try:
-            driver = create_driver(engine='playwright', visible=False)
-            driver.get(url)
-            # 挑战页"尚未解析完成"的标记: 通用标记 + **站点专属标记**(C9, 从站点表读,
-            # 不再把某站的名字写死在代码里)。循环外算一次即可。
+            from sites_config import get_site_pattern
+            标记 = 挑战页标记(get_site_pattern(url) or {})
+        except Exception as e:  # noqa: BLE001 — 必须留痕
+            _log.debug(f'裸 except 吞异常: {type(e).__name__} (站点配置读取)')
+            标记 = 挑战页标记(None)
+
+        has_explicit_proxy = bool(getattr(self, '_当前代理', ''))
+        if host and host in direct_hosts:
+            attempts = [True]
+        elif has_explicit_proxy:
+            attempts = [False]
+        else:
+            attempts = [False, True]
+
+        def _单次尝试(bypass_proxy: bool) -> bool:
+            driver = None
             try:
-                from sites_config import get_site_pattern
-                标记 = 挑战页标记(get_site_pattern(url) or {})
-            except Exception as e:  # noqa: BLE001 — 必须留痕
-                _log.debug(f'裸 except 吞异常: {type(e).__name__} (站点点配置读取)')
-                标记 = 挑战页标记(None)
-            # 等待 JS 挑战执行 (spinner → 跳转真实页), 最长 max_wait 秒
-            deadline = time.time() + max_wait
-            while time.time() < deadline:
-                time.sleep(2)
                 try:
-                    src = driver.page_source
-                    if src and '<title>' in src and not any(m in src for m in 标记):
-                        break
+                    driver = create_driver(
+                        engine='playwright', visible=False,
+                        timeout=15000, bypass_proxy=bypass_proxy,
+                    )
+                except TypeError:
+                    # 兼容测试中仅接受 (engine, visible) 的 mock create_driver
+                    driver = create_driver(engine='playwright', visible=False)
+                driver.get(url)
+                nav_err = str(getattr(driver, 'last_nav_error', '') or '')
+                try:
+                    cur_u = str(getattr(driver, 'current_url', '') or '')
                 except Exception as e:
                     _log.debug(f'裸 except 吞异常: {type(e).__name__}')
-            cookies = driver.get_cookies()
-            if not cookies:
-                _log.info("[反爬检测] 浏览器未获得令牌 cookie")
-                return False
-            # 令牌 cookie 绑定浏览器 UA: 把浏览器 UA 同步到 session,
-            # 否则 requests 用自己的 UA 请求仍会被挑战拦截
-            try:
-                ua = driver.execute_script('return navigator.userAgent;')
-                if ua:
-                    self._fixed_ua = ua
-                    self.session.headers['User-Agent'] = ua
-            except Exception as e:
-                _log.debug(f'裸 except 吞异常: {type(e).__name__}')
-            # 把浏览器 cookie 回灌 requests session (cookie 有效期一般 24 小时)
-            for c in cookies:
-                if c.get('name') and c.get('value') is not None:
+                    cur_u = ''
+                if nav_err or cur_u.startswith('chrome-error://'):
+                    _log.info(
+                        f"[反爬检测] 浏览器加载失败 (直连={bypass_proxy}): "
+                        f"{(nav_err or cur_u)[:120]}"
+                    )
+                    return False
+
+                deadline = time.time() + max_wait
+                while time.time() < deadline:
+                    time.sleep(1.5)
                     try:
-                        self.session.cookies.set(
-                            c['name'], c['value'],
-                            domain=c.get('domain', ''),
-                            path=c.get('path', '/'),
-                        )
-                    except Exception:
-                        try:
-                            self.session.cookies.set(c['name'], c['value'])
-                        except Exception as e:
-                            _log.debug(f'裸 except 吞异常: {type(e).__name__}')
-            _log.info(f"[反爬检测] ✅ 已获取 {len(cookies)} 个令牌 cookie, 回灌 session")
-            return True
-        except Exception as e:
-            _log.info(f"[反爬检测] JS 挑战渲染失败: {e}")
-            return False
-        finally:
-            if driver is not None:
+                        src = driver.page_source
+                        if src and '<title>' in src and not any(m in src for m in 标记):
+                            break
+                    except Exception as e:
+                        _log.debug(f'裸 except 吞异常: {type(e).__name__}')
+                cookies = driver.get_cookies()
+                if not cookies:
+                    _log.info(f"[反爬检测] 浏览器未获得令牌 cookie (直连={bypass_proxy})")
+                    return False
                 try:
-                    driver.quit()
+                    ua = driver.execute_script('return navigator.userAgent;')
+                    if ua:
+                        self._fixed_ua = ua
+                        self.session.headers['User-Agent'] = ua
                 except Exception as e:
                     _log.debug(f'裸 except 吞异常: {type(e).__name__}')
+                for c in cookies:
+                    if c.get('name') and c.get('value') is not None:
+                        try:
+                            self.session.cookies.set(
+                                c['name'], c['value'],
+                                domain=c.get('domain', ''),
+                                path=c.get('path', '/'),
+                            )
+                        except Exception:
+                            try:
+                                self.session.cookies.set(c['name'], c['value'])
+                            except Exception as e:
+                                _log.debug(f'裸 except 吞异常: {type(e).__name__}')
+                if bypass_proxy and host:
+                    direct_hosts.add(host)
+                _log.info(
+                    f"[反爬检测] ✅ 已获取 {len(cookies)} 个令牌 cookie, 回灌 session"
+                    + (" (已自动直连绕过系统代理)" if bypass_proxy else "")
+                )
+                return True
+            except Exception as e:
+                _log.info(f"[反爬检测] JS 挑战渲染失败 (直连={bypass_proxy}): {e}")
+                return False
+            finally:
+                if driver is not None:
+                    try:
+                        driver.quit()
+                    except Exception as e:
+                        _log.debug(f'裸 except 吞异常: {type(e).__name__}')
+
+        for idx, bypass in enumerate(attempts):
+            if idx > 0:
+                _log.info("[反爬检测] 默认代理链路超时或失败，尝试直连模式 (--no-proxy-server) 重试 JS 盾...")
+            if _单次尝试(bypass):
+                return True
+        return False
+
+    def _get_spa_driver(self, bypass_proxy: bool = False):
+        """按线程复用 SPA 正文渲染无头浏览器，统一登记到 `_waf_all_drivers` 以便 close() 回收。"""
+        from browser_driver import create_driver
+        tls = getattr(self, '_spa_tls', None)
+        if tls is None:
+            tls = threading.local()
+            self._spa_tls = tls
+        drv = getattr(tls, 'driver', None)
+        cur_bypass = getattr(tls, 'bypass_proxy', None)
+        if drv is not None and cur_bypass == bypass_proxy:
+            try:
+                _ = drv.current_url
+                return drv
+            except Exception as e:
+                _log.debug(f'[SPA兜底] 复用驱动失效, 重建: {type(e).__name__}')
+                try:
+                    drv.quit()
+                except Exception as qe:
+                    _log.debug(f'裸 except 吞异常: {type(qe).__name__}')
+                tls.driver = None
+        elif drv is not None:
+            try:
+                drv.quit()
+            except Exception as qe:
+                _log.debug(f'裸 except 吞异常: {type(qe).__name__}')
+            tls.driver = None
+
+        try:
+            drv = create_driver(engine='playwright', visible=False, timeout=18000, bypass_proxy=bypass_proxy)
+        except TypeError:
+            drv = create_driver(engine='playwright', visible=False)
+        with self._waf_drivers_lock:
+            self._waf_all_drivers.append(drv)
+        tls.driver = drv
+        tls.bypass_proxy = bypass_proxy
+        return drv
+
+    def _playwright_render_chapter_content(self, chapter_url: str, max_wait: int = 8) -> str:
+        """用无头 Playwright 渲染客户端 SPA (Next.js 等) 章节页并提取清洗正文。
+
+        合规护栏: 若渲染后命中人机校验/Turnstile 页面则立即中止并返回空串。
+        """
+        from urllib.parse import urlsplit
+        host = (urlsplit(chapter_url).netloc or '').lower()
+        direct_hosts = getattr(self, '_js_shield_direct_hosts', None)
+        if direct_hosts is None:
+            direct_hosts = set()
+            self._js_shield_direct_hosts = direct_hosts
+        has_explicit_proxy = bool(getattr(self, '_当前代理', ''))
+        if host and host in direct_hosts:
+            attempts = [True]
+        elif has_explicit_proxy:
+            attempts = [False]
+        else:
+            attempts = [False, True]
+
+        for idx, bypass in enumerate(attempts):
+            try:
+                if idx > 0:
+                    _log.info("[SPA兜底] 默认代理加载失败，切换直连模式重试渲染正文...")
+                drv = self._get_spa_driver(bypass_proxy=bypass)
+                drv.get(chapter_url)
+                nav_err = str(getattr(drv, 'last_nav_error', '') or '')
+                if nav_err:
+                    _log.info(f"[SPA兜底] 页面导航失败 (直连={bypass}): {nav_err[:120]}")
+                    continue
+                deadline = time.time() + max_wait
+                rendered_html = ''
+                while time.time() < deadline:
+                    time.sleep(0.7)
+                    try:
+                        rendered_html = drv.page_source or ''
+                    except Exception as e:
+                        _log.debug(f'[SPA兜底] 读取 page_source 异常: {type(e).__name__}')
+                        break
+                    low = rendered_html.lower()
+                    if any(m in low for m in _SPA_人机校验排除词):
+                        _log.info("[SPA兜底] 检测到人机验证页，按合规边界停止自动渲染")
+                        return ''
+                    try:
+                        visible_len = int(drv.execute_script(
+                            'return (document.body && document.body.innerText ? document.body.innerText.trim().length : 0);'
+                        ) or 0)
+                    except Exception as e:
+                        _log.debug(f'[SPA兜底] 检测正文长度异常: {type(e).__name__}')
+                        visible_len = 0
+                    if visible_len >= 260 and '正在加载章节' not in rendered_html:
+                        break
+                if not rendered_html:
+                    continue
+                soup = BeautifulSoup(rendered_html, 'lxml')
+                fake_resp = type('_SpaResp', (), {'text': rendered_html, 'content': rendered_html.encode('utf-8', 'ignore')})()
+                extracted = self._extract_content_from_html(
+                    soup, fake_resp, chapter_url, chapter_url, text=rendered_html)
+                if not extracted or len(extracted.strip()) < 100:
+                    try:
+                        from 正文抽取 import 智能抽取正文
+                        spa_body, _ = 智能抽取正文(rendered_html)
+                        if spa_body and len(spa_body.strip()) > len((extracted or '').strip()):
+                            extracted = spa_body
+                    except Exception as e:
+                        _log.debug(f'[SPA兜底] 智能抽取正文异常: {type(e).__name__}')
+                cleaned = self.clean_content(extracted or '', site_url=chapter_url) if extracted else ''
+                if len(cleaned.strip()) >= 100:
+                    if bypass and host:
+                        direct_hosts.add(host)
+                    _log.info(f"[SPA兜底] ✅ 浏览器渲染提取成功: {len(cleaned)} 字符")
+                    return cleaned
+            except Exception as e:
+                _log.info(f"[SPA兜底] 浏览器渲染异常 (直连={bypass}): {type(e).__name__}: {e}")
+        return ''
 
     def _selenium_get_soup(self, url, headers):
         """统一 Selenium 抓取: 创建无头 Chrome → 访问页面 → 处理 JS cookie 反爬 → 返回 BeautifulSoup。
@@ -3621,6 +3810,7 @@ class NovelSpider:
 
         # 存储所有页面的内容
         total_content = ""
+        _raw_html_p1 = ""
 
         # 重置页面内容指纹（用于检测重复内容）
         self._last_page_fingerprint = None
@@ -3669,6 +3859,8 @@ class NovelSpider:
                         soup = self.inspect_page(current_url, polite_delay=False)
                         if soup is not None and hasattr(soup, 'prettify'):
                             self._datafile_page_html = str(soup)
+                            if page_index == 0 and not _raw_html_p1:
+                                _raw_html_p1 = self._datafile_page_html
                     except Exception:
                         self._datafile_page_html = None
                     data_text, data_method = decode_chapter_data(
@@ -4103,6 +4295,8 @@ class NovelSpider:
                             soup = BeautifulSoup(text, 'lxml')
 
                     # ===== 正文候选提取链 (第 4 批重构: 原为内联的 695 行) =====
+                    if page_index == 0 and text:
+                        _raw_html_p1 = text
                     content = self._extract_content_from_html(
                         soup, response, current_url, chapter_url, text=text)
 
@@ -4220,6 +4414,13 @@ class NovelSpider:
             if not success:
                 _log.info(f"多次尝试后仍然无法抓取 {current_url}，结束分页抓取")
                 break
+
+        # 通用 SPA/Next.js 无 JS 提示页兜底: 静态未抽到有效正文且页面为客户端渲染壳时自动走浏览器渲染
+        if len((total_content or '').strip()) < 100 and _疑似SPA缺JS壳(_raw_html_p1, total_content):
+            _log.info("[SPA兜底] 静态 HTML 疑似客户端 JS 渲染壳，尝试无头浏览器渲染正文...")
+            _spa_text = self._playwright_render_chapter_content(chapter_url)
+            if _spa_text and len(_spa_text.strip()) >= 100:
+                total_content = _spa_text
 
         # 整章段落级去重 (siteAA/siteAB 等站点分页会重复前页内容)
         if total_content:

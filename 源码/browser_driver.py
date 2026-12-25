@@ -135,12 +135,14 @@ class PlaywrightDriver:
         d.quit()
     """
 
-    def __init__(self, visible=False, user_data_dir=None, timeout=30000):
+    def __init__(self, visible=False, user_data_dir=None, timeout=30000,
+                 bypass_proxy=False):
         """
         Args:
             visible: False=无头模式, True=显示浏览器窗口 (验证码人工处理时)
             user_data_dir: 浏览器用户数据目录 (会话持久化, 复用 Cookie)
             timeout: 页面加载超时(毫秒)
+            bypass_proxy: True=强制直连 (--no-proxy-server), 避开失效的系统代理
         """
         try:
             from playwright.sync_api import sync_playwright
@@ -153,6 +155,8 @@ class PlaywrightDriver:
         self._visible = visible
         self._user_data_dir = user_data_dir
         self._timeout = timeout
+        self._bypass_proxy = bool(bypass_proxy)
+        self.last_nav_error = ''
         self._started = False
 
     # ---- 生命周期 ----
@@ -177,6 +181,8 @@ class PlaywrightDriver:
             '--disable-dev-shm-usage',
             '--disable-extensions',
         ]
+        if self._bypass_proxy:
+            launch_args.append('--no-proxy-server')
         if self._user_data_dir:
             # 会话持久化必须用 launch_persistent_context (不能通过 args 传 --user-data-dir)
             try:
@@ -220,10 +226,12 @@ class PlaywrightDriver:
     def get(self, url):
         """访问页面 (等待 DOMContentLoaded)"""
         self._ensure_started()
+        self.last_nav_error = ''
         try:
             self._page.goto(url, wait_until='domcontentloaded', timeout=self._timeout)
-        except Exception:
-            pass  # 超时/网络错误不阻断, 由调用方检查 page_source
+        except Exception as _e:
+            self.last_nav_error = f'{type(_e).__name__}: {_e}'
+            _dbg("浏览器驱动", f'页面加载异常 ({url}): {self.last_nav_error[:160]}')
         return self
 
     # ---- 页面属性 ----
@@ -355,19 +363,27 @@ class PlaywrightDriver:
 # 工厂: 统一驱动创建入口
 # ============================================================
 
-def create_driver(engine='playwright', visible=False, user_data_dir=None):
+def create_driver(engine='playwright', visible=False, user_data_dir=None,
+                  timeout=30000, bypass_proxy=False):
     """创建浏览器驱动 (引擎可配置)。
 
     Args:
         engine: 'playwright' (反检测, 推荐) / 'selenium' (兼容旧流程)
         visible: 是否可见模式 (验证码人工处理时需要)
         user_data_dir: 会话持久化目录
+        timeout: 页面加载超时 (毫秒)
+        bypass_proxy: True=强制直连忽略系统代理 (--no-proxy-server)
 
     Returns:
         Selenium WebDriver 或 PlaywrightDriver (接口兼容)
     """
     if engine == 'playwright':
-        return PlaywrightDriver(visible=visible, user_data_dir=user_data_dir)
+        return PlaywrightDriver(
+            visible=visible,
+            user_data_dir=user_data_dir,
+            timeout=timeout,
+            bypass_proxy=bypass_proxy,
+        )
     # 引擎: selenium
     from selenium import webdriver
     from selenium.webdriver.chrome.options import Options
@@ -379,9 +395,11 @@ def create_driver(engine='playwright', visible=False, user_data_dir=None):
     options.add_argument('--disable-dev-shm-usage')
     options.add_argument('--disable-blink-features=AutomationControlled')
     options.add_argument('--window-size=800,600')
+    if bypass_proxy:
+        options.add_argument('--no-proxy-server')
     if user_data_dir:
         options.add_argument(f'--user-data-dir={user_data_dir}')
     driver = webdriver.Chrome(options=options)
-    driver.set_page_load_timeout(30)
-    driver.set_script_timeout(30)
+    driver.set_page_load_timeout(max(5, int(timeout / 1000)))
+    driver.set_script_timeout(max(5, int(timeout / 1000)))
     return driver

@@ -35,9 +35,24 @@ from _调试 import _dbg  # noqa: E402
 from _path_utils import (  # noqa: E402
     get_app_base_dir,
     get_default_output_dir,
+    get_resource_dir,
     get_state_root,
     is_frozen,
 )
+
+
+def _定位应用图标() -> Optional[str]:
+    """查找打包或源码态下的应用图标路径 (供 pywebview 窗口与任务栏使用)。"""
+    候选 = (
+        Path(get_resource_dir()) / "脚本" / "图标.ico",
+        Path(get_resource_dir()) / "图标.ico",
+        Path(get_app_base_dir()) / "脚本" / "图标.ico",
+        Path(__file__).resolve().parents[1] / "脚本" / "图标.ico",
+    )
+    for p in 候选:
+        if p.is_file():
+            return str(p)
+    return None
 
 
 def _读取当前版本号() -> str:
@@ -296,17 +311,27 @@ def 启动桌面端(
     webview_mod = None if browser_only else _尝试导入pywebview()
     if webview_mod is not None:
         api = DesktopApi(backend_origin=origin, shell_mode="pywebview")
+        icon_path = _定位应用图标()
         try:
-            win = webview_mod.create_window(
+            win_kwargs = dict(
                 title="拾卷 · Shijuan",
                 url=entry_url,
                 width=1280,
                 height=820,
                 min_size=(960, 640),
                 js_api=api,
+                background_color="#0e1015",
             )
+            try:
+                win = webview_mod.create_window(**win_kwargs)
+            except TypeError:
+                win_kwargs.pop("background_color", None)
+                win = webview_mod.create_window(**win_kwargs)
             api.bind_window(win)
-            webview_mod.start(debug=bool(debug))
+            try:
+                webview_mod.start(debug=bool(debug), icon=icon_path)
+            except TypeError:
+                webview_mod.start(debug=bool(debug))
             return 0
         finally:
             _清理()

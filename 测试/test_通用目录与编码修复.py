@@ -205,5 +205,65 @@ class TestGuard盾与扁平章节与分页缓存(unittest.TestCase):
         self.assertFalse(page2_calls[0][1], "目录分页子页不应强睡 3 秒")
 
 
+class TestSPA正文兜底与代理直连重试(unittest.TestCase):
+    """验证 SPA 无 JS 壳识别合规护栏、正文渲染兜底触发、以及 JS 盾代理超时直连重试。"""
+
+    def test_SPA壳识别命中客户端水合且排除人机验证(self):
+        from 爬虫 import _疑似SPA缺JS壳
+
+        nextjs_html = '<html><body><div>正在加载章节</div><script>self.__next_f.push([])</script></body></html>'
+        self.assertTrue(_疑似SPA缺JS壳(nextjs_html, ''))
+        # 已有足够正文时不再触发
+        self.assertFalse(_疑似SPA缺JS壳(nextjs_html, '正' * 150))
+        # Cloudflare / 人机验证页严禁触发无头渲染
+        cf_html = '<html><title>Just a moment...</title><body>cf-turnstile __next_f</body></html>'
+        self.assertFalse(_疑似SPA缺JS壳(cf_html, ''))
+
+    def test_JS盾代理超时时自动切换bypass_proxy直连并记住主机(self):
+        spider = NovelSpider("https://www.example.com")
+        seen_bypass = []
+
+        def _fake_create_driver(engine='playwright', visible=False, timeout=15000, bypass_proxy=False):
+            seen_bypass.append(bypass_proxy)
+            drv = mock.MagicMock()
+            if not bypass_proxy:
+                drv.last_nav_error = 'TimeoutError: net::ERR_PROXY_CONNECTION_FAILED'
+                drv.current_url = 'chrome-error://chromewebdata/'
+            else:
+                drv.last_nav_error = ''
+                drv.current_url = 'https://www.example.com/book/1/'
+                drv.page_source = '<html><title>正常书页</title><body>ok</body></html>'
+                drv.get_cookies.return_value = [{'name': 'guardok', 'value': '1', 'domain': 'www.example.com', 'path': '/'}]
+                drv.execute_script.return_value = 'Mozilla/5.0 TestBrowser'
+            return drv
+
+        with mock.patch("browser_driver.create_driver", side_effect=_fake_create_driver), \
+             mock.patch("爬虫.time.sleep"):
+            ok = spider._solve_waf_js_challenge("https://www.example.com/book/1/", max_wait=4)
+        self.assertTrue(ok)
+        self.assertEqual(seen_bypass, [False, True])
+        self.assertIn("www.example.com", getattr(spider, "_js_shield_direct_hosts", set()))
+        self.assertEqual(spider.session.cookies.get("guardok"), "1")
+
+    def test_正文提取命中SPA壳时自动触发浏览器渲染兜底(self):
+        spider = NovelSpider("https://www.example.com")
+        spa_html = '<html><body><div>正在加载章节</div><script>self.__next_f.push([1,"x"])</script></body></html>'
+        fake_resp = mock.MagicMock()
+        fake_resp.status_code = 200
+        fake_resp.content = spa_html.encode('utf-8')
+        fake_resp.text = spa_html
+        fake_resp.headers = {'Content-Type': 'text/html; charset=utf-8'}
+        fake_resp.url = 'https://www.example.com/read/1001'
+
+        rendered_body = '第一段真实的章节正文内容，经过客户端脚本渲染后完整呈现出丰富细腻的故事情节。' * 4
+        with mock.patch.object(spider, "_get_with_js_challenge", return_value=fake_resp), \
+             mock.patch.object(spider, "_detect_content_pattern", return_value=None), \
+             mock.patch.object(spider, "inspect_page", return_value=BeautifulSoup(spa_html, "lxml")), \
+             mock.patch.object(spider, "_playwright_render_chapter_content", return_value=rendered_body) as m_spa:
+            content = spider.get_chapter_content("https://www.example.com/read/1001", max_pages=1)
+        m_spa.assert_called_once_with("https://www.example.com/read/1001")
+        self.assertIn("第一段真实的章节正文内容", content)
+
+
 if __name__ == "__main__":
     unittest.main()

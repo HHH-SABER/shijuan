@@ -15,6 +15,7 @@ import {
   Wifi,
 } from 'lucide-react'
 import { apiFetch, buildAuthedUrl, getStoredToken, setStoredToken, TaskSnapshot } from './api'
+import appIconUrl from './assets/app-icon.png'
 import { dictionaries, Locale } from './i18n'
 import { WorkbenchPage } from './pages/WorkbenchPage'
 import { LibraryPage } from './pages/LibraryPage'
@@ -222,12 +223,11 @@ export const App: React.FC = () => {
             className="glass-panel rounded-3xl p-6 sm:p-8 max-w-md w-full space-y-5"
           >
             <div className="flex items-center gap-3">
-              <div
-                className="w-11 h-11 rounded-2xl flex items-center justify-center text-white font-bold text-lg shadow-lg"
-                style={{ background: 'var(--accent)' }}
-              >
-                卷
-              </div>
+              <img
+                src={appIconUrl}
+                alt={t.brand}
+                className="w-11 h-11 rounded-2xl shadow-lg object-cover shrink-0"
+              />
               <div>
                 <h1 className="text-lg font-bold">{t.common.tokenTitle}</h1>
                 <p className="text-xs" style={{ color: 'var(--muted)' }}>
@@ -303,12 +303,11 @@ export const App: React.FC = () => {
           style={{ borderColor: 'var(--border)' }}
         >
           <div className="flex items-center gap-3 px-2 pb-5">
-            <div
-              className="w-9 h-9 rounded-xl flex items-center justify-center text-white font-bold shadow-md"
-              style={{ background: 'var(--accent)' }}
-            >
-              卷
-            </div>
+            <img
+              src={appIconUrl}
+              alt={t.brand}
+              className="w-9 h-9 rounded-xl shadow-md object-cover shrink-0"
+            />
             <div className="min-w-0">
               <div className="font-bold text-sm tracking-tight">{t.brand}</div>
               <div className="text-[11px] font-mono truncate" style={{ color: 'var(--muted)' }}>
@@ -379,12 +378,11 @@ export const App: React.FC = () => {
           style={{ borderColor: 'var(--border)' }}
         >
           <div className="flex items-center gap-2">
-            <div
-              className="w-7 h-7 rounded-lg flex items-center justify-center text-white font-bold text-xs"
-              style={{ background: 'var(--accent)' }}
-            >
-              卷
-            </div>
+            <img
+              src={appIconUrl}
+              alt={t.brand}
+              className="w-7 h-7 rounded-lg object-cover shrink-0"
+            />
             <span className="font-bold text-sm">{t.brand}</span>
           </div>
           <div className="flex items-center gap-1.5">

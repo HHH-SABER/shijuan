@@ -29,7 +29,12 @@ _manifest模板 = {
     'host_permissions': ['http://127.0.0.1/*', 'http://localhost/*'],
     'optional_host_permissions': ['http://*/*', 'https://*/*'],
     'background': {'service_worker': 'background.js'},
-    'action': {'default_popup': 'popup.html', 'default_title': '拾卷 · 凭据与 DOM 中继'},
+    'icons': {'16': 'icons/icon16.png', '48': 'icons/icon48.png', '128': 'icons/icon128.png'},
+    'action': {
+        'default_popup': 'popup.html',
+        'default_title': '拾卷 · 凭据与 DOM 中继',
+        'default_icon': {'16': 'icons/icon16.png', '48': 'icons/icon48.png', '128': 'icons/icon128.png'},
+    },
 }
 
 _说明模板 = """# 拾卷 · 凭据中继（{浏览器} {版本} 版）
@@ -86,6 +91,10 @@ def 构建(浏览器: str, 扩展页: str) -> Path:
 
     for f in 共享文件:
         shutil.copy2(本目录 / f, 目标 / f)
+
+    图标目录 = 本目录 / 'icons'
+    if 图标目录.is_dir():
+        shutil.copytree(图标目录, 目标 / 'icons', dirs_exist_ok=True)
 
     (目标 / 'README.md').write_text(
         _说明模板.format(浏览器=浏览器.capitalize(), 版本=版本, 扩展页=扩展页),
