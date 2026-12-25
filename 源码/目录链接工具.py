@@ -190,6 +190,58 @@ def 智能提取同书章节链接(page_soup, catalog_url: str, base_url: str,
         bucket.append({'title': text, 'url': abs_url})
 
     if not clusters:
+        # 梯队 2: 扁平章节 URL 簇兜底 (站点目录为 /books/<book_id>, 但章节为扁平 /read/<chap_id> 不含书号)
+        # 严格护栏: 仅认常见阅读前缀 + 纯数字章 ID + 至少 3 章且 ≥60% 标题带明确章节序号特征
+        flat_pat = re.compile(
+            r'^/(?P<prefix>read|chapter|chapters|view|article|section|part|c|p)/(?P<cid>\d+)(?:\.html?)?$',
+            re.I,
+        )
+        chap_cue = re.compile(
+            r'(?:^\s*\d+[\.、:：\s\-]|第\s*[0-9一二三四五六七八九十百千零两]+\s*[章回节卷话集部]|'
+            r'^\s*(?:chapter|ch\.|ep\.|episode|part)\s*\d+|（\d+(?:-\d+)?）|\(\d+(?:-\d+)?\))',
+            re.I,
+        )
+        flat_clusters: dict = {}
+        for a in page_soup.find_all('a', href=True):
+            href = (a.get('href') or '').strip()
+            if not href or href.startswith(('javascript:', '#', 'mailto:', 'tel:')):
+                continue
+            text = ' '.join((a.get_text() or '').split())
+            if len(text) < 2:
+                continue
+            compact = re.sub(r'\s+', '', text)
+            if compact in _跨前缀导航精确词 or any(w in text for w in ('正序', '倒序', '切换')):
+                continue
+            abs_url = urljoin(catalog_url or base_url or '', href)
+            sp = urlsplit(abs_url)
+            if sp.scheme not in ('http', 'https'):
+                continue
+            if cur_host and sp.netloc.lower() != cur_host:
+                continue
+            if abs_url.rstrip('/') == cur_norm or _是非章节链接(abs_url, 含index前缀=True):
+                continue
+            if 章节正则 and not _章节链接合正则(abs_url, 章节正则):
+                continue
+            fm = flat_pat.match(sp.path or '')
+            if not fm:
+                continue
+            flat_clusters.setdefault('/' + fm.group('prefix').lower(), []).append({'title': text, 'url': abs_url})
+
+        best_flat = []
+        for fprefix, frows in flat_clusters.items():
+            fdedup, fseen = [], set()
+            for r in frows:
+                if r['url'] not in fseen:
+                    fseen.add(r['url'])
+                    fdedup.append(r)
+            if len(fdedup) < 3:
+                continue
+            cued = sum(1 for r in fdedup if chap_cue.search(r['title']))
+            if cued / len(fdedup) >= 0.6 and len(fdedup) > len(best_flat):
+                best_flat = fdedup
+        if best_flat:
+            _log.info(f"[扁平目录提取] 命中 {len(best_flat)} 个扁平章节链接")
+            return best_flat
         return []
 
     def _cluster_score(item):

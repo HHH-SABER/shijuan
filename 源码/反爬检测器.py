@@ -153,12 +153,18 @@ class 反爬检测器:
                 建议策略={'retry_after': 0, 'rotate_ua': False,
                         'use_selenium': True, 'cooldown': 0})
 
-        # ---- 2. WAF JS 动态令牌挑战 ----
+        # ---- 2. WAF JS 动态令牌挑战 (401 @wafjs 或 HTTP 200 短脚本 /_guard/auto.js) ----
         hit_markers = [m for m in _WAF_JS_MARKERS if m in body]
         if 状态码 == 401 and hit_markers:
             证据 = [f'状态码={状态码}'] + [f'body含{m}' for m in hit_markers]
             return 反爬识别结果(
                 机制='waf_js_challenge', 置信度=0.9, 证据=证据,
+                建议策略={'retry_after': 0, 'rotate_ua': False,
+                        'use_selenium': True, 'cooldown': 0})
+        if 状态码 in (200, 401, 403) and len(body) < 1024 and '/_guard/' in body_lower:
+            证据 = [f'状态码={状态码}', 'body含/_guard/', f'页面短({len(body)}字节)']
+            return 反爬识别结果(
+                机制='waf_js_challenge', 置信度=0.92, 证据=证据,
                 建议策略={'retry_after': 0, 'rotate_ua': False,
                         'use_selenium': True, 'cooldown': 0})
 

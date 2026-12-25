@@ -217,21 +217,26 @@ except Exception:
 
 
 def _is_waf_js_challenge(response) -> bool:
-    """判断响应是否为 WAF JS 动态令牌挑战页 (某站 等)
+    """判断响应是否为 WAF / JS Guard 动态令牌挑战页。
 
-    特征: 401 + Loading 转圈动画 + /@wafjs? 混淆脚本
+    覆盖两类形态:
+      1. 401/403/429 + Loading 转圈动画 + /@wafjs? 混淆脚本
+      2. HTTP 200/401/403 + 极短页面 (<1024B) + `<script src="/_guard/auto.js">` 类 JS 盾
     """
     try:
-        if response.status_code not in (401, 403, 429):
-            return False
+        code = int(getattr(response, 'status_code', 0) or 0)
         text = response.text or ''
+        if code in (200, 401, 403) and len(text) < 1024 and '/_guard/' in text.lower():
+            return True
+        if code not in (401, 403, 429):
+            return False
         return ('@wafjs' in text) or ('Loading...' in text and '__WV' in text) \
             or ('Loading...' in text and 'wafjs' in text)
     except Exception:
         return False
 
 
-挑战页通用标记 = ('@wafjs', 'Loading...')
+挑战页通用标记 = ('@wafjs', 'Loading...', '/_guard/')
 
 
 # WAF 验证码页的传统标记 (站点专属历史遗留, 保留以兼容既有分支行为)
@@ -621,7 +626,7 @@ _RESP_CACHE_MAX = RESP_CACHE_MAX   # 单点定义在 页面抓取 (批 4 桥接)
 # 命中这些特征的 200 响应是反爬挑战/校验页, 一律不缓存
 # (缓存它们会让 TTL 内的重试拿到同一脏页面, 本可恢复的瞬时失败变确定性失败)
 _CHALLENGE_MARKERS = ('ge_js_validator', 'window.location.reload',
-                      '__wafcaptcha', '_waform', '访问频率太高')
+                      '__wafcaptcha', '_waform', '访问频率太高', '/_guard/')
 
 
 def _含挑战特征(text_head: str) -> bool:
@@ -1276,8 +1281,8 @@ class NovelSpider:
                     except Exception as e:
                         _log.info(f"[反爬检测] WAF 验证码处理异常: {e}")
 
-            # 2. WAF JS 动态令牌挑战 (某站等: 401 + @wafjs 混淆脚本)
-            if is_waf_captcha_page is not None and _is_waf_js_challenge(response):
+            # 2. WAF JS 动态令牌挑战 (401 @wafjs 或 HTTP 200 /_guard/auto.js JS 盾)
+            if _is_waf_js_challenge(response):
                 if not hasattr(self, '_waf_js_last_try'):
                     self._waf_js_last_try = 0.0
                 _now_t = time.time()
@@ -1579,10 +1584,14 @@ class NovelSpider:
                 _log.info(f"[适配器] 自定义目录解析: {adapter['source']}")
                 # clean_title: 站点专属标题清洗能力 (§Wave 2 外置解析器要用),
                 # 属通用能力透传, 不含任何站点信息。
+                def _适配器分页取页(u, polite_delay=False):
+                    time.sleep(0.35)
+                    return self.inspect_page(u, polite_delay=False)
+
                 return 调适配器接口(
                     'parse_catalog', catalog_url, adapter,
                     soup, catalog_url, self.base_url,
-                    sort_chapters=sort_chapters, fetch=self.inspect_page,
+                    sort_chapters=sort_chapters, fetch=_适配器分页取页,
                     clean_title=self.clean_chapter_title,
                 )
         except Exception as e:
@@ -1720,9 +1729,9 @@ class NovelSpider:
             _log.debug(f'裸 except 吞异常: {type(e).__name__} (waf_captcha 不可用, 跳过质询页判定)')
 
         # ===== 站点专属目录解析 (第 4 批重构: 原为内联的 ~660 行 if 链) =====
-        # 命中站点即返回其章节列表; 未命中返回 None, 继续走下方通用流程。
+        # 命中站点且返回非空章节即返回; 若适配器因站点改版返回空列表 [], 则自动回退下方通用解析。
         parsed = self._parse_catalog_by_site(catalog_url, sort_chapters, soup)
-        if parsed is not None:
+        if parsed:
             _折叠 = _目录折叠提示(soup, len(parsed))
             _可疑 = _目录列表可疑(parsed)
             if _折叠 or _可疑:
@@ -1733,6 +1742,8 @@ class NovelSpider:
                 if _折叠自救层 == 0:      # 只在顶层自救一次 (防递归)
                     parsed = self._折叠自救(soup, catalog_url, parsed, sort_chapters)
             return parsed
+        elif parsed is not None:
+            _log.info("[适配器] 专属目录解析返回 0 章 (疑似站点改版), 自动回退通用目录解析")
 
         # 通用提取段 (第 4 批修复: 曾随路径计算误切进 _resolve_novel_paths, 迁回此处)
         chapters = []
@@ -1853,11 +1864,25 @@ class NovelSpider:
                     catalog_link = None
         
         effective_catalog_url = catalog_link or catalog_url
+        # 分页当次缓存: 探测后续分页时留存 soup, 避免遍历抽章时 20s 缓存过期重抓+再睡 3s
+        prefetched_soups = {}
+        if soup is not None and soup.find():
+            prefetched_soups[effective_catalog_url] = soup
+
+        def _分页取页(u, polite_delay=False):
+            if u in prefetched_soups:
+                return prefetched_soups[u]
+            time.sleep(0.35)
+            sp = self.inspect_page(u, polite_delay=False)
+            if sp is not None and sp.find():
+                prefetched_soups[u] = sp
+            return sp
+
         # 处理分页（特别针对siteAJ等有分页的网站）
         # 对于siteP网站，使用/mulu/分页URL格式
         # Wave 2 批次2: 站点专属"目录分页URL"(探测后续目录页)走适配器
         _附加页 = _站点策略(effective_catalog_url, '目录分页URL', base_url=self.base_url,
-                         起始URL=catalog_link, fetch=self.inspect_page)
+                         起始URL=catalog_link, fetch=_分页取页)
         if _附加页:
             page_urls = list(_附加页)
         else:
@@ -1875,39 +1900,40 @@ class NovelSpider:
                 next_page_url = next_page_link.get('href')
                 if not next_page_url.startswith('http'):
                     next_page_url = urljoin(effective_catalog_url, next_page_url)
-                page_urls.append(next_page_url)
+                if next_page_url not in page_urls:
+                    page_urls.append(next_page_url)
 
-                # 继续查找下一页，最多查找30页 (长篇小说目录可能分页较多)
-                for _ in range(29):
-                    try:
-                        next_soup = self.inspect_page(next_page_url)
-                        next_page_link = None
-                        for text in next_page_texts:
-                            next_page_link = next_soup.find('a', string=lambda s: s and text in s)
-                            if next_page_link:
+                    # 继续查找下一页，最多查找30页 (长篇小说目录可能分页较多)
+                    for _ in range(29):
+                        try:
+                            next_soup = _分页取页(next_page_url)
+                            next_page_link = None
+                            for text in next_page_texts:
+                                next_page_link = next_soup.find('a', string=lambda s: s and text in s)
+                                if next_page_link:
+                                    break
+                            if not next_page_link:
                                 break
-                        if not next_page_link:
-                            break
-                        next_page_url = next_page_link.get('href')
-                        if not next_page_url.startswith('http'):
-                            next_page_url = urljoin(effective_catalog_url, next_page_url)
-                        if next_page_url not in page_urls:
-                            page_urls.append(next_page_url)
-                        else:
-                            break
-                    except Exception:
-                        break  # 分页探测失败即终止, 已获取的分页仍可用
+                            next_page_url = next_page_link.get('href')
+                            if not next_page_url.startswith('http'):
+                                next_page_url = urljoin(effective_catalog_url, next_page_url)
+                            if next_page_url not in page_urls:
+                                page_urls.append(next_page_url)
+                            else:
+                                break
+                        except Exception:
+                            break  # 分页探测失败即终止, 已获取的分页仍可用
 
         _log.info(f"找到 {len(page_urls)} 个分页页面")
         
         # 遍历所有分页页面
         for _pidx, page_url in enumerate(page_urls):
             _log.info(f"处理分页页面: {page_url}")
-            # 首页直接复用已获取的 soup (避免 _预渲染HTML 或跳转后的 catalog_soup 被旧缓存覆盖)
-            if _pidx == 0 and page_url == effective_catalog_url and soup is not None and soup.find():
-                page_soup = soup
+            # 优先复用本次探测已拉取的 soup (含 _预渲染HTML / 跳转后目录页 / 多页分页缓存)
+            if page_url in prefetched_soups:
+                page_soup = prefetched_soups[page_url]
             else:
-                page_soup = self.inspect_page(page_url)
+                page_soup = self.inspect_page(page_url, polite_delay=(_pidx == 0))
 
             # 尝试不同的常见章节列表选择器
             chapter_selectors = [
@@ -2150,11 +2176,16 @@ class NovelSpider:
                                 chapters.append({'title': text, 'url': url})
 
                 # 跨路径前缀同书章节提取兜底 (例: 目录 /index/73/73830/ vs 章节 /read/73830/*.html,
-                # 或 目录 /bookpage/64804/ vs 章节 /volume/64804/*.html):
+                # 或 目录 /bookpage/64804/ vs 章节 /volume/64804/*.html, 或扁平 /read/<章号>):
                 # 仅在既有选择器与前缀匹配均为 0 章时启用, 对现有可用站点零扰动
                 if not chapters:
                     from 目录链接工具 import 智能提取同书章节链接 as _跨前缀提章
                     _rescued = _跨前缀提章(page_soup, page_url, self.base_url, 章节正则=章节正则)
+                    if not _rescued and 章节正则:
+                        # 站点改版导致旧 chapter_url_regex 全量误拦时自动放宽自愈
+                        _rescued = _跨前缀提章(page_soup, page_url, self.base_url, 章节正则='')
+                        if _rescued:
+                            _log.info(f"[跨前缀目录提取] 旧 chapter_url_regex 未命中任何链接(疑似站点改版), 放宽正则后挽救 {len(_rescued)} 章")
                     if _rescued:
                         chapters.extend(_rescued)
                         _log.info(f"[跨前缀目录提取] 挽救成功: 从 {page_url} 提取 {len(_rescued)} 章")
@@ -2236,10 +2267,11 @@ class NovelSpider:
                 continue
             if chap['url'] not in seen_urls:
                 seen_urls.add(chap['url'])
-                # 清理章节标题
+                # 清理章节标题 (留存原题供下方排序键兜底, 排完即清理)
                 original_title = chap['title']
                 chap['title'] = self.clean_chapter_title(chap['title'])
                 if original_title != chap['title']:
+                    chap['_raw_title'] = original_title
                     _log.info(f"[标题清理] '{original_title[:30]}...' -> '{chap['title'][:30]}...'")
                 unique_chapters.append(chap)
             else:
@@ -2295,35 +2327,39 @@ class NovelSpider:
                     r'章节(\d+)',  # 章节X
                     r'(\d+)话',    # X话
                     r'[（(](\d+)(?:[-~—]\d+)?[）)]',  # 书名（01-03）/ (04)
+                    r'^\s*(\d+)[\.、:：\s]',  # 扁平序号标题 (1.xxx / 2、xxx)
                 ]
 
-                for i, pattern in enumerate(patterns):
-                    match = re.search(pattern, title)
-                    if match:
-                        try:
-                            num_str = match.group(1)
-                            # 如果是纯数字
-                            if num_str.isdigit():
-                                key = int(num_str)
-                                _log.debug(f"[排序键值] '{title[:30]}' -> {key} (模式{i+1}: 数字)")
-                                return (1, 0, key)
-                            # 如果是中文数字
-                            if num_str in chinese_nums:
-                                key = chinese_nums[num_str]
-                                _log.debug(f"[排序键值] '{title[:30]}' -> {key} (模式{i+1}: 中文数字)")
-                                return (1, 0, key)
-                            # 尝试解析复杂中文数字（如二十三）
-                            if '十' in num_str:
-                                parts = num_str.split('十')
-                                tens = chinese_nums.get(parts[0], 1) if parts[0] else 1
-                                ones = chinese_nums.get(parts[1], 0) if len(parts) > 1 and parts[1] else 0
-                                key = tens * 10 + ones
-                                _log.debug(f"[排序键值] '{title[:30]}' -> {key} (模式{i+1}: 复杂中文数字)")
-                                return (1, 0, key)
-                            _log.debug(f"[排序键值] '{title[:30]}' -> 9999 (模式{i+1}: 无法解析)")
-                            return (2, 0, 0.0)
-                        except (ValueError, KeyError, IndexError):
-                            pass  # 该模式解析失败, 尝试下一模式
+                for _cand_title in (title, chap.get('_raw_title', '')):
+                    if not _cand_title:
+                        continue
+                    for i, pattern in enumerate(patterns):
+                        match = re.search(pattern, _cand_title)
+                        if match:
+                            try:
+                                num_str = match.group(1)
+                                # 如果是纯数字
+                                if num_str.isdigit():
+                                    key = int(num_str)
+                                    _log.debug(f"[排序键值] '{title[:30]}' -> {key} (模式{i+1}: 数字)")
+                                    return (1, 0, key)
+                                # 如果是中文数字
+                                if num_str in chinese_nums:
+                                    key = chinese_nums[num_str]
+                                    _log.debug(f"[排序键值] '{title[:30]}' -> {key} (模式{i+1}: 中文数字)")
+                                    return (1, 0, key)
+                                # 尝试解析复杂中文数字（如二十三）
+                                if '十' in num_str:
+                                    parts = num_str.split('十')
+                                    tens = chinese_nums.get(parts[0], 1) if parts[0] else 1
+                                    ones = chinese_nums.get(parts[1], 0) if len(parts) > 1 and parts[1] else 0
+                                    key = tens * 10 + ones
+                                    _log.debug(f"[排序键值] '{title[:30]}' -> {key} (模式{i+1}: 复杂中文数字)")
+                                    return (1, 0, key)
+                                _log.debug(f"[排序键值] '{title[:30]}' -> 9999 (模式{i+1}: 无法解析)")
+                                return (2, 0, 0.0)
+                            except (ValueError, KeyError, IndexError):
+                                pass  # 该模式解析失败, 尝试下一模式
 
                 # 尝试从URL中提取章节号
                 url = chap['url']
@@ -2363,14 +2399,11 @@ class NovelSpider:
                 _log.info(f"  {_i+1}. {chapters[_i]['title'][:40]}")
 
             chapters.sort(key=chapter_sort_key)
-
-            _log.info(f"[章节排序] 排序后顺序 (共 {len(chapters)} 章, 展示头尾各5条):")
-            for _i in _排序样本下标(len(chapters)):
-                _log.info(f"  {_i+1}. {chapters[_i]['title'][:40]}")
-            for i, chap in enumerate(chapters):
-                _log.debug(f"  {i+1}. {chap['title'][:40]}")
         else:
             _log.info("保持原目录顺序，不进行自动排序")
+
+        for _c in chapters:
+            _c.pop('_raw_title', None)
 
         _log.info(f"\n共找到 {len(chapters)} 个章节（已去重并排序）")
         _任务事件.发布('章节总数', 总数=len(chapters))        # U19 结构化事件

@@ -144,5 +144,66 @@ class Test单章跳目录与预渲染复用(unittest.TestCase):
         self.assertEqual(len(chaps), 2)
 
 
+class TestGuard盾与扁平章节与分页缓存(unittest.TestCase):
+    """验证 /_guard/auto.js 识别、适配器0章回退扁平目录、以及多页目录不重复抓取。"""
+
+    def test_guard_auto_js被识别为WAF_JS挑战且不缓存(self):
+        from 爬虫 import _is_waf_js_challenge, _含挑战特征
+        from 反爬检测器 import 反爬检测器
+
+        resp = mock.MagicMock()
+        resp.status_code = 200
+        resp.text = '<script src="/_guard/auto.js"></script>'
+        resp.headers = {}
+        resp.url = "https://www.example.com/book/100/"
+
+        self.assertTrue(_is_waf_js_challenge(resp))
+        self.assertTrue(_含挑战特征(resp.text))
+        res = 反爬检测器().识别(resp)
+        self.assertEqual(res.机制, "waf_js_challenge")
+
+    def test_适配器返回0章自动回退通用并提取扁平read章节且按序排好(self):
+        html = """
+        <html><body>
+          <a href="/">首页</a>
+          <a href="/read/9001">开始阅读</a>
+          <a href="/read/9010">10. 最终决战</a>
+          <a href="/read/9001">1. 序幕初启</a>
+          <a href="/read/9002">2. 暗流涌动</a>
+          <a href="/read/9003">3. 破局而出</a>
+        </body></html>
+        """
+        spider = NovelSpider("https://www.example.com")
+        with mock.patch.object(spider, "_parse_catalog_by_site", return_value=[]), \
+             mock.patch("sites_config.get_site_pattern", return_value={"chapter_url_regex": r"/old_book/\d+/[0-9a-f]+\.html"}):
+            chaps = spider.get_chapter_list(
+                "https://www.example.com/books/806914",
+                sort_chapters=True,
+                _预渲染HTML=html,
+            )
+        self.assertEqual(len(chaps), 4)
+        self.assertEqual([c["title"] for c in chaps], ["序幕初启", "暗流涌动", "破局而出", "最终决战"])
+
+    def test_多页目录探测复用soup不重复发请求(self):
+        p1 = '<html><body><a href="/book/100/1.html">第1章</a><a href="/book/100/2.html">第2章</a><a href="/book/100/?page=2">下一页</a></body></html>'
+        p2 = '<html><body><a href="/book/100/3.html">第3章</a><a href="/book/100/4.html">第4章</a></body></html>'
+        spider = NovelSpider("https://www.example.com")
+        calls = []
+
+        def _fake_inspect(url, polite_delay=True):
+            calls.append((url, polite_delay))
+            return BeautifulSoup(p2 if "page=2" in url else p1, "lxml")
+
+        with mock.patch.object(spider, "_parse_catalog_by_site", return_value=None), \
+             mock.patch.object(spider, "inspect_page", side_effect=_fake_inspect):
+            chaps = spider.get_chapter_list("https://www.example.com/book/100/", sort_chapters=True)
+
+        self.assertEqual(len(chaps), 4)
+        # 每一页都只抓取一次, 第 2 页不会被重抓
+        page2_calls = [c for c in calls if "page=2" in c[0]]
+        self.assertEqual(len(page2_calls), 1)
+        self.assertFalse(page2_calls[0][1], "目录分页子页不应强睡 3 秒")
+
+
 if __name__ == "__main__":
     unittest.main()
