@@ -70,6 +70,27 @@ export interface DesktopBridge {
   pick_folder?: (initialDir?: string) => Promise<string> | string
   open_in_explorer?: (targetPath?: string) => Promise<{ ok?: boolean; path?: string; error?: string }> | { ok?: boolean; path?: string; error?: string }
   get_runtime_info?: () => Promise<Record<string, any>> | Record<string, any>
+  resolve_close?: (action: 'tray' | 'exit' | 'cancel', remember?: boolean) => Promise<{ ok?: boolean; action?: string; error?: string }> | { ok?: boolean; action?: string; error?: string }
+  hide_to_tray?: () => Promise<{ ok?: boolean; error?: string }> | { ok?: boolean; error?: string }
+}
+
+export async function resolveWindowClose(
+  action: 'tray' | 'exit' | 'cancel',
+  remember = false,
+): Promise<{ ok?: boolean; action?: string; error?: string }> {
+  const bridge = window.pywebview?.api
+  if (bridge && typeof bridge.resolve_close === 'function') {
+    try {
+      const res = await bridge.resolve_close(action, remember)
+      if (res && typeof res === 'object') return res
+    } catch {
+      // fall back to loopback FastAPI endpoint
+    }
+  }
+  return await apiFetch('/api/v1/admin/local/window-close-resolve', {
+    method: 'POST',
+    body: JSON.stringify({ action, remember }),
+  })
 }
 
 declare global {

@@ -148,6 +148,127 @@ class Test桌面壳逻辑(unittest.TestCase):
         fake_proc.wait.assert_called_once()
         m_stop.assert_called()
 
+    def test_窗口关闭拦截按偏好分流询问托盘与退出(self):
+        fake_win = mock.MagicMock()
+        api = desktop_shell.DesktopApi("http://127.0.0.1:8760")
+        api.bind_window(fake_win)
+
+        # 1) ask: 取消直接关闭并推送 window_close_requested 事件
+        with mock.patch.object(desktop_shell, "读取关闭行为偏好", return_value="ask"), \
+             mock.patch.object(desktop_shell, "_统计运行中任务数", return_value=2), \
+             mock.patch("远控.事件总线.总线.发布") as m_pub:
+            self.assertFalse(api.on_window_closing())
+            m_pub.assert_called_once_with("window_close_requested", {"running": 2})
+
+        # 2) tray: 取消关闭并异步隐藏到托盘
+        with mock.patch.object(desktop_shell, "读取关闭行为偏好", return_value="tray"), \
+             mock.patch.object(api, "hide_to_tray") as m_hide:
+            self.assertFalse(api.on_window_closing())
+            import time as _t
+            _t.sleep(0.08)
+            m_hide.assert_called_once()
+
+        # 3) exit: 放行关闭
+        with mock.patch.object(desktop_shell, "读取关闭行为偏好", return_value="exit"):
+            self.assertTrue(api.on_window_closing())
+
+    def test_托盘隐藏先建托盘失败时不隐藏窗口并支持恢复与记住偏好(self):
+        fake_win = mock.MagicMock()
+        api = desktop_shell.DesktopApi("http://127.0.0.1:8760")
+        api.bind_window(fake_win)
+
+        # 托盘启动失败时严禁隐藏窗口
+        with mock.patch("gui_components.tray.启动托盘", side_effect=RuntimeError("no tray")):
+            res_fail = api.hide_to_tray()
+            self.assertFalse(res_fail["ok"])
+            fake_win.hide.assert_not_called()
+
+        # 托盘启动成功后隐藏窗口、发气泡，并支持显示恢复与彻底退出
+        fake_icon = mock.MagicMock()
+        with mock.patch("gui_components.tray.启动托盘", return_value=fake_icon) as m_start_tray, \
+             mock.patch("gui_components.tray.停止托盘") as m_stop_tray, \
+             mock.patch.object(desktop_shell, "保存关闭行为偏好", return_value=True) as m_save:
+            res_ok = api.resolve_close("tray", remember=True)
+            self.assertTrue(res_ok["ok"])
+            m_save.assert_called_once_with("tray")
+            m_start_tray.assert_called_once()
+            fake_win.hide.assert_called_once()
+            fake_icon.notify.assert_called_once()
+
+            res_show = api.show_window()
+            self.assertTrue(res_show["ok"])
+            fake_win.show.assert_called_once()
+            fake_win.restore.assert_called_once()
+
+            res_exit = api.resolve_close("exit", remember=False)
+            self.assertTrue(res_exit["ok"])
+            self.assertTrue(api._force_exit)
+            m_stop_tray.assert_called_once_with(fake_icon)
+            import time as _t
+            _t.sleep(0.1)
+            fake_win.destroy.assert_called_once()
+
+    def test_关闭行为偏好兼容旧配置并支持后端设置校验与解析路由(self):
+        import json as _json
+        import shutil as _shutil
+        import tempfile as _tf
+        from fastapi.testclient import TestClient
+        import 界面偏好
+        from 远控 import 服务, 管理路由, 配置
+
+        tmp_dir = Path(_tf.mkdtemp(prefix="shijuan_close_pref_"))
+        try:
+            data_dir = tmp_dir / "数据"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            (data_dir / "客户端配置.json").write_text(
+                _json.dumps({"关闭行为": "托盘"}, ensure_ascii=False), encoding="utf-8"
+            )
+            cfg_val = {"启用": True, "端口": 8760, "绑定": "127.0.0.1", "token": "testtoken"}
+            界面偏好.清空缓存()
+            with mock.patch("_path_utils.get_state_root", return_value=str(tmp_dir)), \
+                 mock.patch.object(desktop_shell, "get_state_root", return_value=str(tmp_dir)), \
+                 mock.patch.object(管理路由, "get_state_root", return_value=str(tmp_dir)), \
+                 mock.patch.object(配置, "取配置", return_value=cfg_val), \
+                 mock.patch.object(服务, "取配置", return_value=cfg_val), \
+                 mock.patch.object(管理路由, "取配置", return_value=cfg_val):
+                界面偏好.清空缓存()
+                self.assertEqual(desktop_shell.读取关闭行为偏好(), "tray")
+
+                client = TestClient(服务.app)
+                r_bad = client.put(
+                    "/api/v1/admin/settings?k=testtoken",
+                    json={"偏好": {"关闭行为": "invalid"}},
+                )
+                self.assertEqual(r_bad.status_code, 400)
+
+                r_ok = client.put(
+                    "/api/v1/admin/settings?k=testtoken",
+                    json={"偏好": {"关闭行为": "ask"}},
+                )
+                self.assertEqual(r_ok.status_code, 200)
+                self.assertEqual(r_ok.json()["偏好"]["关闭行为"], "ask")
+
+                fake_bridge = mock.MagicMock()
+                fake_bridge.resolve_close.return_value = {"ok": True, "action": "tray"}
+                with mock.patch.object(desktop_shell, "取活动桌面桥", return_value=fake_bridge):
+                    r_res = client.post(
+                        "/api/v1/admin/local/window-close-resolve?k=testtoken",
+                        json={"action": "tray", "remember": True},
+                    )
+                    self.assertEqual(r_res.status_code, 200)
+                    fake_bridge.resolve_close.assert_called_once_with("tray", remember=True)
+        finally:
+            界面偏好.清空缓存()
+            _shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_现代前端构建产物包含关闭隐藏托盘弹窗与设置文案(self):
+        assets_dir = Path(__file__).resolve().parents[1] / "源码" / "远控" / "web_dist" / "assets"
+        js_files = list(assets_dir.glob("*.js"))
+        self.assertTrue(js_files)
+        bundle = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in js_files)
+        for marker in ("window_close_requested", "隐藏到托盘", "记住我的选择", "关闭主窗口时"):
+            self.assertIn(marker, bundle)
+
 
 if __name__ == "__main__":
     unittest.main()

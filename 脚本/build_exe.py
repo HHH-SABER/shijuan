@@ -663,9 +663,11 @@ def main():
             "风控事件", "站点漂移检测", "dns_doh", "content_decoder",
             "decrypt_utils", "captcha_module", "waf_captcha", "browser_driver",
             "site_probe", "epub_exporter", "任务事件", "日志",
-            "gui_components.task_manager",
+            "gui_components.task_manager", "gui_components.tray",
+            "pystray", "PIL.Image", "PIL.ImageDraw",
         ])
         cmd.extend(["--collect-submodules", "远控"])
+        cmd.extend(["--collect-submodules", "pystray"])
         try:
             import webview as _wv  # noqa: F401
             cmd.extend(["--collect-all", "webview"])

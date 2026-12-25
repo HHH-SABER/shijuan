@@ -1,21 +1,25 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import { AnimatePresence, motion, MotionConfig } from 'framer-motion'
 import {
+  AlertTriangle,
   BookOpen,
   Clock,
   Globe,
   KeyRound,
   Languages,
   Layers,
+  Minimize2,
   Moon,
+  Power,
   Puzzle,
   Settings,
   Sparkles,
   Sun,
   Wifi,
 } from 'lucide-react'
-import { apiFetch, buildAuthedUrl, getStoredToken, setStoredToken, TaskSnapshot } from './api'
+import { apiFetch, buildAuthedUrl, getStoredToken, resolveWindowClose, setStoredToken, TaskSnapshot } from './api'
 import appIconUrl from './assets/app-icon.png'
+import { Modal } from './components/Modal'
 import { dictionaries, Locale } from './i18n'
 import { WorkbenchPage } from './pages/WorkbenchPage'
 import { LibraryPage } from './pages/LibraryPage'
@@ -23,7 +27,7 @@ import { PurifyPage } from './pages/PurifyPage'
 import { SitesPage } from './pages/SitesPage'
 import { HistoryPage } from './pages/HistoryPage'
 import { ExtensionPage } from './pages/ExtensionPage'
-import { SettingsPage, ThemeChoice } from './pages/SettingsPage'
+import { CloseBehaviorChoice, SettingsPage, ThemeChoice } from './pages/SettingsPage'
 
 type PageId = 'workbench' | 'library' | 'purify' | 'sites' | 'history' | 'extension' | 'settings'
 
@@ -72,6 +76,10 @@ export const App: React.FC = () => {
     return 'system'
   })
   const [motionEnabled, setMotionEnabled] = useState(true)
+  const [closeBehavior, setCloseBehavior] = useState<CloseBehaviorChoice>('ask')
+  const [closePromptOpen, setClosePromptOpen] = useState(false)
+  const [closeRemember, setCloseRemember] = useState(false)
+  const [closeBusy, setCloseBusy] = useState(false)
 
   const [overview, setOverview] = useState<any>(null)
   const [tasks, setTasks] = useState<TaskSnapshot[]>([])
@@ -121,6 +129,9 @@ export const App: React.FC = () => {
       if (typeof ov?.偏好?.动效 === 'boolean') {
         setMotionEnabled(ov.偏好.动效)
       }
+      if (ov?.偏好?.关闭行为 === 'ask' || ov?.偏好?.关闭行为 === 'tray' || ov?.偏好?.关闭行为 === 'exit') {
+        setCloseBehavior(ov.偏好.关闭行为)
+      }
       setAuthed(true)
       setAuthError('')
     } catch (err: any) {
@@ -156,9 +167,28 @@ export const App: React.FC = () => {
     }
     es.addEventListener('tasks_snapshot', handleTasks)
     es.addEventListener('tasks_update', handleTasks)
+    const handleCloseReq = () => {
+      if (closed) return
+      setCloseRemember(false)
+      setClosePromptOpen(true)
+    }
+    const handleSettingsUpdated = (ev: MessageEvent) => {
+      try {
+        const d = JSON.parse(ev.data)
+        if (d?.关闭行为 === 'ask' || d?.关闭行为 === 'tray' || d?.关闭行为 === 'exit') {
+          setCloseBehavior(d.关闭行为)
+        }
+      } catch {
+        // ignore
+      }
+    }
+    es.addEventListener('window_close_requested', handleCloseReq)
+    es.addEventListener('settings_updated', handleSettingsUpdated)
+    window.addEventListener('shijuan:close-requested', handleCloseReq)
     return () => {
       closed = true
       es.close()
+      window.removeEventListener('shijuan:close-requested', handleCloseReq)
     }
   }, [authed, token])
 
@@ -192,6 +222,33 @@ export const App: React.FC = () => {
       method: 'PUT',
       body: JSON.stringify({ 偏好: { 主题: th } }),
     }).catch(() => {})
+  }
+
+  function handleCloseBehaviorChange(cb: CloseBehaviorChoice) {
+    setCloseBehavior(cb)
+    apiFetch('/api/v1/admin/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ 偏好: { 关闭行为: cb } }),
+    }).catch(() => {})
+  }
+
+  async function handleConfirmClose(action: 'tray' | 'exit') {
+    setCloseBusy(true)
+    try {
+      const res = await resolveWindowClose(action, closeRemember)
+      if (res?.ok === false) {
+        notify(res.error || 'Operation failed', 'err')
+        return
+      }
+      if (closeRemember) {
+        setCloseBehavior(action)
+      }
+      setClosePromptOpen(false)
+    } catch (err: any) {
+      notify(err?.message || 'Operation failed', 'err')
+    } finally {
+      setCloseBusy(false)
+    }
   }
 
   function handleQuickThemeToggle() {
@@ -439,6 +496,8 @@ export const App: React.FC = () => {
                   onThemeChange={handleThemeChange}
                   motionEnabled={motionEnabled}
                   onMotionChange={setMotionEnabled}
+                  closeBehavior={closeBehavior}
+                  onCloseBehaviorChange={handleCloseBehaviorChange}
                   overview={overview}
                   onRefresh={loadInitial}
                   notify={notify}
@@ -479,6 +538,78 @@ export const App: React.FC = () => {
             <span>{t.nav.settings}</span>
           </button>
         </nav>
+
+        {/* Window Close Confirmation Modal (Hide to Tray vs Exit) */}
+        <Modal
+          open={closePromptOpen}
+          onClose={() => !closeBusy && setClosePromptOpen(false)}
+          title={t.closeDialog.title}
+        >
+          <div className="space-y-4 text-xs">
+            <p className="leading-relaxed" style={{ color: 'var(--fg)' }}>
+              {t.closeDialog.desc}
+            </p>
+
+            {stats.运行中 > 0 && (
+              <div
+                className="p-3 rounded-xl flex items-start gap-2.5 leading-relaxed"
+                style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{t.closeDialog.runningWarn.replace('{n}', String(stats.运行中))}</span>
+              </div>
+            )}
+
+            <p className="text-[11px]" style={{ color: 'var(--muted)' }}>
+              {t.closeDialog.trayHint}
+            </p>
+
+            <label className="flex items-center gap-2 cursor-pointer select-none pt-1">
+              <input
+                type="checkbox"
+                checked={closeRemember}
+                onChange={(e) => setCloseRemember(e.target.checked)}
+                className="w-4 h-4 accent-[var(--accent)] cursor-pointer"
+              />
+              <span style={{ color: 'var(--muted)' }}>{t.closeDialog.remember}</span>
+            </label>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t" style={{ borderColor: 'var(--border)' }}>
+              <button
+                type="button"
+                disabled={closeBusy}
+                onClick={() => handleConfirmClose('exit')}
+                className="px-3.5 py-2 rounded-xl inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                style={{ background: 'var(--surface-2)', color: 'var(--danger)' }}
+              >
+                <Power className="w-3.5 h-3.5" />
+                {t.closeDialog.exitNow}
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={closeBusy}
+                  onClick={() => setClosePromptOpen(false)}
+                  className="px-3.5 py-2 rounded-xl cursor-pointer disabled:opacity-50"
+                  style={{ background: 'var(--surface-2)', color: 'var(--muted)' }}
+                >
+                  {t.common.cancel}
+                </button>
+                <button
+                  type="button"
+                  autoFocus
+                  disabled={closeBusy}
+                  onClick={() => handleConfirmClose('tray')}
+                  className="px-4 py-2 rounded-xl font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+                >
+                  <Minimize2 className="w-3.5 h-3.5" />
+                  {t.closeDialog.hideToTray}
+                </button>
+              </div>
+            </div>
+          </div>
+        </Modal>
 
         {/* Floating Toast */}
         <AnimatePresence>

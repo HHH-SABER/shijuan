@@ -219,6 +219,10 @@ const zhCN = {
     themeDark: '深邃墨夜',
     motion: '流畅物理动效',
     motionDesc: '关闭后所有切换与过渡立即降级为无动效直显',
+    closeBehavior: '关闭主窗口时',
+    closeAsk: '每次询问',
+    closeTray: '隐藏到托盘',
+    closeExit: '直接退出',
     defaultThreads: '默认并发线程',
     defaultDelay: '默认请求间隔 (秒)',
     defaultEpub: '默认完成后导出 EPUB',
@@ -228,6 +232,15 @@ const zhCN = {
     stateRoot: '状态数据根目录',
     version: '当前引擎版本',
     mode: '运行形态',
+  },
+  closeDialog: {
+    title: '关闭拾卷',
+    desc: '关闭主窗口时，是否隐藏到系统托盘以保持后台抓取和远控常驻？',
+    runningWarn: '当前仍有 {n} 个抓取任务正在运行，隐藏到托盘可继续在后台完成抓取（直接退出则可在下次启动后断点续传）。',
+    remember: '记住我的选择（可在「偏好与设置」中随时改回询问）',
+    hideToTray: '隐藏到托盘',
+    exitNow: '直接退出',
+    trayHint: '提示：隐藏后可在右下角系统托盘双击拾卷图标随时恢复主窗口',
   },
 }
 
@@ -450,6 +463,10 @@ const enUS: typeof zhCN = {
     themeDark: 'Ink Dark',
     motion: 'Fluid Motion Effects',
     motionDesc: 'Disable to switch immediately to crisp zero-motion transitions',
+    closeBehavior: 'When Closing Window',
+    closeAsk: 'Ask Every Time',
+    closeTray: 'Hide to Tray',
+    closeExit: 'Exit Directly',
     defaultThreads: 'Default Threads',
     defaultDelay: 'Default Delay (s)',
     defaultEpub: 'Export EPUB by default',
@@ -459,6 +476,15 @@ const enUS: typeof zhCN = {
     stateRoot: 'State Data Directory',
     version: 'Engine Version',
     mode: 'Runtime Mode',
+  },
+  closeDialog: {
+    title: 'Close Shijuan',
+    desc: 'Hide the main window to the system tray to keep background crawling and remote access alive?',
+    runningWarn: '{n} crawl task(s) are still running. Hide to tray to continue in the background (exiting supports resume on next launch).',
+    remember: 'Remember my choice (changeable anytime in Settings)',
+    hideToTray: 'Hide to Tray',
+    exitNow: 'Exit Directly',
+    trayHint: 'Tip: Double-click the Shijuan tray icon in the bottom-right corner anytime to restore.',
   },
 }
 

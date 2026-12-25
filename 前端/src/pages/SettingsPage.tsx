@@ -4,6 +4,7 @@ import { apiFetch, openLocalFolder, pickLocalFolder } from '../api'
 import { Locale } from '../i18n'
 
 export type ThemeChoice = 'system' | 'light' | 'dark'
+export type CloseBehaviorChoice = 'ask' | 'tray' | 'exit'
 
 interface SettingsPageProps {
   t: any
@@ -13,6 +14,8 @@ interface SettingsPageProps {
   onThemeChange: (th: ThemeChoice) => void
   motionEnabled: boolean
   onMotionChange: (flag: boolean) => void
+  closeBehavior: CloseBehaviorChoice
+  onCloseBehaviorChange: (cb: CloseBehaviorChoice) => void
   overview: any
   onRefresh?: () => void
   notify: (msg: string, tone?: 'ok' | 'err') => void
@@ -26,6 +29,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onThemeChange,
   motionEnabled,
   onMotionChange,
+  closeBehavior,
+  onCloseBehaviorChange,
   overview,
   onRefresh,
   notify,
@@ -51,6 +56,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         语言: locale,
         主题: theme,
         动效: motionEnabled,
+        关闭行为: closeBehavior,
         默认线程: Number(threads) || 4,
         默认延迟: Math.max(0, Number(delay) || 0),
         默认导出EPUB: defaultEpub,
@@ -174,6 +180,32 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             onChange={(e) => onMotionChange(e.target.checked)}
             className="w-4 h-4 accent-[var(--accent)] cursor-pointer"
           />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t" style={{ borderColor: 'var(--border)' }}>
+          <div className="font-semibold text-sm">{t.settings.closeBehavior}</div>
+          <div className="inline-flex rounded-xl p-1" style={{ background: 'var(--surface-2)' }}>
+            {(
+              [
+                ['ask', t.settings.closeAsk],
+                ['tray', t.settings.closeTray],
+                ['exit', t.settings.closeExit],
+              ] as const
+            ).map(([val, label]) => (
+              <button
+                key={val}
+                type="button"
+                onClick={() => onCloseBehaviorChange(val)}
+                className="px-3 py-1.5 rounded-lg font-medium cursor-pointer"
+                style={{
+                  background: closeBehavior === val ? 'var(--surface)' : 'transparent',
+                  color: closeBehavior === val ? 'var(--fg)' : 'var(--muted)',
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-4 border-t" style={{ borderColor: 'var(--border)' }}>

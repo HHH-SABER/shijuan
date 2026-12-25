@@ -13,11 +13,13 @@
 """
 import argparse
 import atexit
+import json
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -122,13 +124,84 @@ def _查找独立应用浏览器() -> Optional[str]:
     return None
 
 
+_有效关闭行为 = ("ask", "tray", "exit")
+_旧关闭行为映射 = {
+    "询问": "ask",
+    "ask": "ask",
+    "托盘": "tray",
+    "tray": "tray",
+    "退出": "exit",
+    "exit": "exit",
+}
+
+_活动桌面桥: Optional["DesktopApi"] = None
+
+
+def 取活动桌面桥() -> Optional["DesktopApi"]:
+    """返回当前运行中的桌面壳 DesktopApi 实例 (仅本机桌面端有效)。"""
+    return _活动桌面桥
+
+
+def 读取关闭行为偏好() -> str:
+    """读取关闭窗口行为偏好 ('ask' | 'tray' | 'exit')，兼容旧 Flet 客户端配置。"""
+    try:
+        import 界面偏好 as _pref
+        val = _pref.取("关闭行为", None)
+        if isinstance(val, str) and val.strip() in _旧关闭行为映射:
+            return _旧关闭行为映射[val.strip()]
+    except Exception as _e:
+        _dbg("桌面壳", f"读取界面偏好关闭行为失败: {type(_e).__name__}: {_e}")
+    # 兼容旧 Flet 客户端配置.json
+    try:
+        legacy_path = Path(get_state_root()) / "数据" / "客户端配置.json"
+        if legacy_path.is_file():
+            raw = json.loads(legacy_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                lv = str(raw.get("关闭行为", "") or "").strip()
+                if lv in _旧关闭行为映射:
+                    return _旧关闭行为映射[lv]
+    except Exception as _e:
+        _dbg("桌面壳", f"读取旧关闭行为配置失败: {type(_e).__name__}: {_e}")
+    return "ask"
+
+
+def 保存关闭行为偏好(mode: str) -> bool:
+    """持久化关闭窗口行为偏好 ('ask' | 'tray' | 'exit')。"""
+    norm = _旧关闭行为映射.get(str(mode or "").strip())
+    if norm not in _有效关闭行为:
+        return False
+    try:
+        import 界面偏好 as _pref
+        return bool(_pref.设置("关闭行为", norm))
+    except Exception as _e:
+        _dbg("桌面壳", f"保存关闭行为偏好失败: {type(_e).__name__}: {_e}")
+        return False
+
+
+def _统计运行中任务数() -> int:
+    try:
+        from 远控 import 服务 as _远控服务
+        mgr = _远控服务._任务管理器()
+        with mgr._lock:
+            return sum(1 for t in mgr.tasks.values() if t.status in ("running", "pending"))
+    except Exception as _e:
+        _dbg("桌面壳", f"统计运行中任务数失败: {type(_e).__name__}: {_e}")
+        return 0
+
+
 class DesktopApi:
     """暴露给现代前端的受控原生能力桥 (pywebview `window.pywebview.api`)。"""
 
-    def __init__(self, backend_origin: str, shell_mode: str = "pywebview"):
+    def __init__(self, backend_origin: str, shell_mode: str = "pywebview",
+                 icon_path: Optional[str] = None):
         self._backend_origin = backend_origin.rstrip("/")
         self._shell_mode = shell_mode
+        self._icon_path = icon_path or _定位应用图标() or ""
         self._window = None
+        self._tray_icon = None
+        self._tray_notified = False
+        self._tray_lock = threading.Lock()
+        self._force_exit = False
 
     def bind_window(self, window: Any) -> None:
         self._window = window
@@ -149,7 +222,140 @@ class DesktopApi:
             "base_dir": get_app_base_dir(),
             "frozen": bool(is_frozen()),
             "installed_mode": installed,
+            "supports_tray": self._shell_mode == "pywebview",
+            "close_behavior": 读取关闭行为偏好(),
         }
+
+    def cleanup_tray(self) -> None:
+        """幂等关闭系统托盘图标，避免退出后任务栏残留幽灵图标。"""
+        with self._tray_lock:
+            icon = self._tray_icon
+            self._tray_icon = None
+        if icon is not None:
+            try:
+                from gui_components.tray import 停止托盘
+                停止托盘(icon)
+            except Exception as _e:
+                _dbg("桌面壳", f"停止托盘失败: {type(_e).__name__}: {_e}")
+
+    def show_window(self) -> Dict[str, Any]:
+        """从托盘恢复并激活主窗口。"""
+        win = self._window
+        if win is None:
+            return {"ok": False, "error": "窗口未绑定"}
+        try:
+            if hasattr(win, "show"):
+                win.show()
+            if hasattr(win, "restore"):
+                win.restore()
+            return {"ok": True}
+        except Exception as _e:
+            _dbg("桌面壳", f"恢复主窗口失败: {type(_e).__name__}: {_e}")
+            return {"ok": False, "error": str(_e)}
+
+    def hide_to_tray(self) -> Dict[str, Any]:
+        """先确保托盘图标启动成功，再隐藏主窗口（防托盘不可用时窗口失踪）。"""
+        win = self._window
+        if win is None:
+            return {"ok": False, "error": "窗口未绑定"}
+        with self._tray_lock:
+            need_start = self._tray_icon is None
+        if need_start:
+            try:
+                from gui_components.tray import 启动托盘
+                icon_file = self._icon_path or _定位应用图标() or ""
+                tray_obj = 启动托盘(
+                    icon_file,
+                    显示=self.show_window,
+                    退出=self.exit_app,
+                )
+                with self._tray_lock:
+                    self._tray_icon = tray_obj
+                _记录日志("[托盘] 已隐藏到系统托盘（双击托盘图标可恢复主窗口）")
+            except Exception as _e:
+                _dbg("桌面壳", f"系统托盘启动失败，保持窗口可见: {type(_e).__name__}: {_e}")
+                return {"ok": False, "error": f"系统托盘不可用: {_e}"}
+        try:
+            if hasattr(win, "hide"):
+                win.hide()
+        except Exception as _e:
+            _dbg("桌面壳", f"隐藏主窗口失败: {type(_e).__name__}: {_e}")
+            return {"ok": False, "error": str(_e)}
+        if not self._tray_notified:
+            self._tray_notified = True
+            with self._tray_lock:
+                icon = self._tray_icon
+            if icon is not None:
+                try:
+                    icon.notify("已隐藏到系统托盘，双击托盘图标恢复主窗口", "拾卷")
+                except Exception as _e:
+                    _dbg("桌面壳", f"发送托盘气泡提示失败(忽略): {type(_e).__name__}: {_e}")
+        return {"ok": True, "action": "tray"}
+
+    def exit_app(self) -> Dict[str, Any]:
+        """彻底退出应用：标记放行 → 停托盘 → 异步销毁窗口（防阻塞 WinForms/JS 回调）。"""
+        self._force_exit = True
+        self.cleanup_tray()
+        win = self._window
+        if win is not None and hasattr(win, "destroy"):
+            def _do_destroy():
+                time.sleep(0.05)
+                try:
+                    win.destroy()
+                except Exception as _e:
+                    _dbg("桌面壳", f"销毁主窗口失败: {type(_e).__name__}: {_e}")
+            threading.Thread(target=_do_destroy, name="桌面退出", daemon=True).start()
+        return {"ok": True, "action": "exit"}
+
+    def resolve_close(self, action: str, remember: bool = False) -> Dict[str, Any]:
+        """处理用户在关闭确认弹窗中作出的选择 ('tray' | 'exit' | 'cancel')。"""
+        act = str(action or "").strip().lower()
+        if act == "cancel":
+            return {"ok": True, "action": "cancel"}
+        if act not in ("tray", "exit"):
+            return {"ok": False, "error": f"不支持的关闭动作: {act}"}
+        if remember:
+            保存关闭行为偏好(act)
+            try:
+                from 远控.事件总线 import 总线 as _事件总线
+                _事件总线.发布("settings_updated", {"关闭行为": act})
+            except Exception as _e:
+                _dbg("桌面壳", f"广播关闭行为设置更新失败: {type(_e).__name__}: {_e}")
+        if act == "tray":
+            return self.hide_to_tray()
+        return self.exit_app()
+
+    def on_window_closing(self) -> bool:
+        """pywebview `window.events.closing` 钩子：返回 False 拦截关闭，True 放行关闭。"""
+        if self._force_exit:
+            self.cleanup_tray()
+            return True
+        behavior = 读取关闭行为偏好()
+        if behavior == "exit":
+            self._force_exit = True
+            self.cleanup_tray()
+            return True
+        if behavior == "tray":
+            threading.Thread(target=self.hide_to_tray, name="隐藏到托盘", daemon=True).start()
+            return False
+        # behavior == 'ask': 通知现代前端弹出关闭确认对话框 (非阻塞, 防 WinForms UI 线程死锁)
+        running = _统计运行中任务数()
+        try:
+            from 远控.事件总线 import 总线 as _事件总线
+            _事件总线.发布("window_close_requested", {"running": running})
+        except Exception as _e:
+            _dbg("桌面壳", f"SSE 推送关闭询问事件失败: {type(_e).__name__}: {_e}")
+        win = self._window
+        if win is not None and hasattr(win, "evaluate_js"):
+            def _notify_js():
+                try:
+                    win.evaluate_js(
+                        f"window.dispatchEvent(new CustomEvent('shijuan:close-requested', {{detail: {{running: {int(running)}}}}}));"
+                    )
+                except Exception as _e:
+                    _dbg("桌面壳", f"evaluate_js 通知关闭弹窗失败(忽略): {type(_e).__name__}: {_e}")
+            threading.Thread(target=_notify_js, name="通知关闭弹窗", daemon=True).start()
+        return False
 
     def pick_folder(self, initial_dir: str = "") -> str:
         """调用系统原生目录选择框, 返回所选绝对路径 (取消则返回空串)。"""
@@ -310,8 +516,10 @@ def 启动桌面端(
 
     webview_mod = None if browser_only else _尝试导入pywebview()
     if webview_mod is not None:
-        api = DesktopApi(backend_origin=origin, shell_mode="pywebview")
+        global _活动桌面桥
         icon_path = _定位应用图标()
+        api = DesktopApi(backend_origin=origin, shell_mode="pywebview", icon_path=icon_path)
+        _活动桌面桥 = api
         try:
             win_kwargs = dict(
                 title="拾卷 · Shijuan",
@@ -328,12 +536,21 @@ def 启动桌面端(
                 win_kwargs.pop("background_color", None)
                 win = webview_mod.create_window(**win_kwargs)
             api.bind_window(win)
+            events = getattr(win, "events", None)
+            if events is not None and hasattr(events, "closing"):
+                try:
+                    events.closing += api.on_window_closing
+                except Exception as _e:
+                    _dbg("桌面壳", f"绑定窗口 closing 事件失败: {type(_e).__name__}: {_e}")
             try:
                 webview_mod.start(debug=bool(debug), icon=icon_path)
             except TypeError:
                 webview_mod.start(debug=bool(debug))
             return 0
         finally:
+            api.cleanup_tray()
+            if _活动桌面桥 is api:
+                _活动桌面桥 = None
             _清理()
 
     # 降级路径: 优先 Edge/Chrome 独立应用窗口 (配独立 profile 保证关窗即停服), 否则默认浏览器

@@ -77,12 +77,18 @@ def _取界面偏好全部() -> dict:
         '语言': 'zh-CN',
         '主题': 'dark',
         '动效': True,
+        '关闭行为': 'ask',
         '默认输出目录': get_default_output_dir(),
         '默认线程': 4,
         '默认延迟': 0.5,
         '默认导出EPUB': False,
         '默认保留快照': True,
     }
+    try:
+        from desktop_shell import 读取关闭行为偏好
+        默认['关闭行为'] = 读取关闭行为偏好()
+    except Exception as e:
+        _log.debug(f'读取关闭行为偏好失败(忽略): {type(e).__name__}: {e}')
     try:
         import 界面偏好 as _pref
         for k, v in list(默认.items()):
@@ -555,7 +561,7 @@ def 更新设置(body: dict, request: Request, k: Optional[str] = None,
     _鉴权(k, authorization)
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail='请求体须为 JSON 对象')
-    允许偏好键 = {'语言', '主题', '动效', '默认输出目录', '默认线程', '默认延迟', '默认导出EPUB', '默认保留快照'}
+    允许偏好键 = {'语言', '主题', '动效', '关闭行为', '默认输出目录', '默认线程', '默认延迟', '默认导出EPUB', '默认保留快照'}
     偏好入参 = body.get('偏好') or body.get('preferences')
     if isinstance(偏好入参, dict):
         import 界面偏好 as _pref
@@ -566,6 +572,8 @@ def 更新设置(body: dict, request: Request, k: Optional[str] = None,
                 raise HTTPException(status_code=400, detail='语言仅支持 zh-CN / en-US')
             if key == '主题' and val not in ('light', 'dark', 'system'):
                 raise HTTPException(status_code=400, detail='主题仅支持 light / dark / system')
+            if key == '关闭行为' and val not in ('ask', 'tray', 'exit'):
+                raise HTTPException(status_code=400, detail='关闭行为仅支持 ask / tray / exit')
             if key == '默认线程':
                 val = max(1, min(32, int(val)))
             if key == '默认延迟':
@@ -895,3 +903,31 @@ def 本机打开目录(request: Request, body: Optional[dict] = None,
         return _打开本地路径(target)
 
     return _打开本地路径(raw_path)
+
+
+@router.post('/local/window-close-resolve')
+def 本机处理关闭确认(request: Request, body: dict,
+             k: Optional[str] = None,
+             authorization: Optional[str] = Header(default=None)):
+    """接收前端关闭确认弹窗结果 ('tray' | 'exit' | 'cancel') 并委派给桌面壳。"""
+    _鉴权(k, authorization)
+    if not _是否本机请求(request):
+        raise HTTPException(status_code=403, detail='仅本机桌面端允许控制窗口关闭行为')
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail='请求体须为 JSON 对象')
+    action = str(body.get('action', '') or '').strip().lower()
+    remember = bool(body.get('remember', False))
+    if action not in ('tray', 'exit', 'cancel'):
+        raise HTTPException(status_code=400, detail='action 仅支持 tray / exit / cancel')
+    try:
+        from desktop_shell import 取活动桌面桥, 保存关闭行为偏好
+        bridge = 取活动桌面桥()
+    except Exception as e:
+        _log.debug(f'获取桌面壳桥接失败: {type(e).__name__}: {e}')
+        bridge = None
+        保存关闭行为偏好 = None
+    if bridge is not None:
+        return bridge.resolve_close(action, remember=remember)
+    if remember and action in ('tray', 'exit') and callable(保存关闭行为偏好):
+        保存关闭行为偏好(action)
+    return {'ok': False, 'error': '当前运行在普通浏览器模式，不支持系统托盘隐藏'}
