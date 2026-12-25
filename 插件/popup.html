@@ -49,6 +49,17 @@
   <button class="wide" id="add" style="margin-top:6px">加入白名单并推送</button>
 
   <div class="divider"></div>
+  <div class="section">高反爬页面 DOM 中继（已过盾页面直传）</div>
+  <div class="row">
+    <label for="domKind">类型</label>
+    <select id="domKind">
+      <option value="chapter">正文章节页（实时预览抽取）</option>
+      <option value="catalog">书籍目录页</option>
+    </select>
+  </div>
+  <button class="wide" id="pushDom">推送当前页 DOM 到拾卷</button>
+
+  <div class="divider"></div>
   <div class="row"><label for="port">端口</label><input id="port" placeholder="8760"></div>
   <div class="row"><label for="token">token</label><input id="token" type="password" autocomplete="off" placeholder="从程序「远控」页复制"></div>
   <button class="wide" id="save">保存设置并测试连通</button>

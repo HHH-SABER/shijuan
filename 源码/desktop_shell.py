@@ -191,6 +191,47 @@ class DesktopApi:
             return {"ok": False, "error": str(_e)}
 
 
+def _记录日志(msg: str, level: str = "info") -> None:
+    """写文件日志并在有控制台时同步打印 (pythonw 无黑框模式下不会因 stdout=None 报错)。"""
+    try:
+        import 日志 as _alog
+        logger = _alog.get("桌面壳")
+        getattr(logger, level, logger.info)(msg)
+    except Exception:
+        pass  # 刻意静默: 日志链路兜底
+    if sys.stdout is not None:
+        try:
+            print(msg, flush=True)
+        except OSError:
+            pass  # 刻意静默: 无控制台句柄时跳过打印
+
+
+def _弹窗报错(标题: str, 内容: str) -> None:
+    """无控制台 (pythonw) 模式下遇到致命启动错误时弹出原生提示框, 避免静默退出。"""
+    _记录日志(f"[ERROR] {标题}: {内容}", level="error")
+    if sys.platform == "win32" and sys.stdout is None:
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(0, 内容, 标题, 0x10)
+        except Exception:
+            pass  # 刻意静默: 弹窗兜底失败不影响返回码
+
+
+def _独立应用配置目录() -> str:
+    """给 Edge/Chrome --app= 模式提供独立 profile 目录。
+
+    原因: 若本机已打开普通 Edge 窗口, 不传 --user-data-dir 时子进程会把窗口
+    转交给已有 Edge 后立即退出, 导致 proc.wait() 提前返回并关停后端服务。
+    使用独立 profile 后, 窗口生命周期与本机后端严格绑定: 关窗即停服、零残留。
+    """
+    profile_dir = os.path.join(get_state_root(), "web_shell_profile")
+    try:
+        os.makedirs(profile_dir, exist_ok=True)
+    except OSError as _e:
+        _dbg("桌面壳", f"创建独立应用配置目录失败: {_e}")
+    return profile_dir
+
+
 def _尝试导入pywebview():
     try:
         import webview  # type: ignore
@@ -221,7 +262,7 @@ def 启动桌面端(
     # 拉起内嵌后端 (force=True 保证即使局域网远控关闭, 本机桌面壳仍可用)
     thread = 远控服务.后台启动(host=bind_host, port=actual_port, force=True)
     if thread is None and not 远控服务.运行中():
-        print("[ERROR] 无法启动内嵌后端服务，请检查端口或日志。")
+        _弹窗报错("拾卷启动失败", "无法启动内嵌后端服务，请检查端口占用或日志。")
         return 1
 
     def _清理():
@@ -233,7 +274,7 @@ def 启动桌面端(
     atexit.register(_清理)
 
     if not 等待后端就绪(actual_port, timeout=8.0):
-        print(f"[ERROR] 后端服务在 127.0.0.1:{actual_port} 启动超时。")
+        _弹窗报错("拾卷启动超时", f"后端服务在 127.0.0.1:{actual_port} 未能就绪。")
         _清理()
         return 1
 
@@ -242,7 +283,7 @@ def 启动桌面端(
     origin = f"http://127.0.0.1:{actual_port}"
 
     if no_open:
-        print(f"[OK] 拾卷现代后端已就绪: {origin}/app")
+        _记录日志(f"[OK] 拾卷现代后端已就绪: {origin}/app")
         try:
             while 远控服务.运行中():
                 time.sleep(0.5)
@@ -270,21 +311,24 @@ def 启动桌面端(
         finally:
             _清理()
 
-    # 降级路径: 优先 Edge/Chrome 独立应用窗口, 否则默认浏览器
+    # 降级路径: 优先 Edge/Chrome 独立应用窗口 (配独立 profile 保证关窗即停服), 否则默认浏览器
     browser_exe = _查找独立应用浏览器()
     proc = None
     try:
         if browser_exe:
-            print(f"[INFO] 未检测到 pywebview，已使用独立应用窗口打开: {origin}/app")
+            profile_dir = _独立应用配置目录()
+            _记录日志(f"[INFO] 未检测到 pywebview，已使用独立应用窗口打开: {origin}/app")
             proc = subprocess.Popen([
                 browser_exe,
                 f"--app={entry_url}",
+                f"--user-data-dir={profile_dir}",
+                "--no-first-run",
+                "--no-default-browser-check",
                 "--window-size=1280,820",
             ])
         else:
-            print(f"[INFO] 未检测到 pywebview，已在默认浏览器打开: {origin}/app")
+            _记录日志(f"[INFO] 未检测到 pywebview，已在默认浏览器打开: {origin}/app")
             webbrowser.open(entry_url)
-        print("[INFO] 保持本窗口运行以维持后台服务，按 Ctrl+C 可安全退出。")
         if proc is not None:
             proc.wait()
         else:

@@ -143,6 +143,52 @@ async function 推送域名(domain) {
   });
 }
 
+async function 采集标签DOM(tabId) {
+  if (!chrome.scripting || !chrome.scripting.executeScript) {
+    throw new Error('当前浏览器不支持 chrome.scripting 页面读取接口');
+  }
+  return new Promise((resolve, reject) => {
+    try {
+      chrome.scripting.executeScript(
+        {
+          target: { tabId },
+          func: () => ({
+            html: document.documentElement ? document.documentElement.outerHTML : '',
+            title: document.title || '',
+            url: location.href || '',
+          }),
+        },
+        (results) => {
+          const 错 = chrome.runtime && chrome.runtime.lastError;
+          if (错) return reject(new Error(错.message || String(错)));
+          const first = Array.isArray(results) && results[0] ? results[0].result : null;
+          if (!first || !first.html) {
+            return reject(new Error('未能读取到页面 HTML 内容（请确认已授权该站点）'));
+          }
+          resolve(first);
+        }
+      );
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+
+async function 推送DOM(参数) {
+  const captured = await 采集标签DOM(参数.tabId);
+  const html = String(captured.html || '');
+  if (!html.trim()) throw new Error('页面 DOM 为空');
+  if (new Blob([html]).size > 8 * 1024 * 1024) {
+    throw new Error('当前页面 HTML 超过 8MB 上限，无法推送');
+  }
+  return 调接口('/dom', 'POST', {
+    url: captured.url || 参数.url,
+    title: captured.title || 参数.title || '',
+    kind: 参数.kind === 'catalog' ? 'catalog' : 'chapter',
+    html,
+  });
+}
+
 // ---- 周期同步: 白名单以爬虫侧为准, 逐域推送 (失败静默, 不打扰用户) ----
 // 同步周期 (2026-10-23: 5→2 分钟, 让"已连接"状态更实时; 同时兜住没有
 // chrome.alarms 的浏览器 —— 顶层抛错会让整个 service worker 失效)
@@ -173,6 +219,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: true, data: await 调接口('/ping') });
       } else if (msg.type === 'push') {
         sendResponse({ ok: true, data: await 推送域名(msg.domain) });
+      } else if (msg.type === 'pushDom') {
+        sendResponse({ ok: true, data: await 推送DOM(msg) });
       } else if (msg.type === 'crawl') {
         sendResponse(await 建抓取任务(msg));
       } else if (msg.type === 'whitelist') {

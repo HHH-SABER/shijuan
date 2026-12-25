@@ -132,6 +132,7 @@ class Test桌面壳逻辑(unittest.TestCase):
         cmd = m_popen.call_args.args[0]
         self.assertEqual(cmd[0], r"C:\fake\msedge.exe")
         self.assertEqual(cmd[1], "--app=http://127.0.0.1:18761/app?k=tok99")
+        self.assertTrue(any(str(a).startswith("--user-data-dir=") for a in cmd), "应使用独立应用配置目录以绑定关窗生命周期")
         fake_proc.wait.assert_called_once()
         m_stop.assert_called()
 

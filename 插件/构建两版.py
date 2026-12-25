@@ -19,17 +19,17 @@ import zipfile
 from pathlib import Path
 
 本目录 = Path(__file__).resolve().parent
-版本 = '1.0.0'
+版本 = '1.1.0'
 共享文件 = ('background.js', 'popup.html', 'popup.js')
 
 _manifest模板 = {
     'manifest_version': 3,
     'version': 版本,
-    'permissions': ['cookies', 'storage', 'activeTab', 'alarms'],
+    'permissions': ['cookies', 'storage', 'activeTab', 'alarms', 'scripting'],
     'host_permissions': ['http://127.0.0.1/*', 'http://localhost/*'],
     'optional_host_permissions': ['http://*/*', 'https://*/*'],
     'background': {'service_worker': 'background.js'},
-    'action': {'default_popup': 'popup.html', 'default_title': '拾卷 · 凭据中继'},
+    'action': {'default_popup': 'popup.html', 'default_title': '拾卷 · 凭据与 DOM 中继'},
 }
 
 _说明模板 = """# 拾卷 · 凭据中继（{浏览器} {版本} 版）
@@ -58,6 +58,7 @@ _说明模板 = """# 拾卷 · 凭据中继（{浏览器} {版本} 版）
 ## 使用
 
 - 单个站点：打开目标小说站（确认能看到正文）→ 插件图标 → 「加入白名单并推送」
+- 高反爬过盾页面：在浏览器中通过验证看到正文后 → 点「推送当前页 DOM 到拾卷」，即可直传已渲染 HTML 给本机拾卷做实时抽取预览与缓存
 - 自动同步：白名单内的域每 2 分钟自动重新推送（浏览器 Cookie 变了会自动跟上）
 
 ## 边界
@@ -78,8 +79,8 @@ def 构建(浏览器: str, 扩展页: str) -> Path:
     目标.mkdir(parents=True)
 
     manifest = dict(_manifest模板)
-    manifest['name'] = f'拾卷 · 凭据中继（{浏览器.capitalize()} 版）'
-    manifest['description'] = f'把当前网站的登录 Cookie 推送给本机拾卷（{浏览器.capitalize()} 版，仅限白名单站点）'
+    manifest['name'] = f'拾卷 · 凭据与 DOM 中继（{浏览器.capitalize()} 版）'
+    manifest['description'] = f'把当前网站的登录 Cookie 或已渲染 DOM 推送给本机拾卷（{浏览器.capitalize()} 版，仅限白名单站点）'
     (目标 / 'manifest.json').write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
 

@@ -8,6 +8,8 @@
 
 let 当前域 = '';
 let 当前网址 = '';
+let 当前标题 = '';
+let 当前标签ID = null;
 
 function 设状态(文字, 是错 = false) {
   const el = document.getElementById('status');
@@ -76,13 +78,18 @@ function 读写存储(取, 键s, 值) {
 async function 初始化() {
   try {
     const tab = await 取当前标签();
+    if (tab && typeof tab.id === 'number') {
+      当前标签ID = tab.id;
+    }
     if (tab && tab.url && /^https?:/.test(tab.url)) {
       try {
         当前网址 = tab.url;
         当前域 = new URL(tab.url).hostname;
+        当前标题 = String(tab.title || '').trim();
       } catch (e) {
         当前域 = '';
         当前网址 = '';
+        当前标题 = '';
       }
     }
     const 域框 = 取元素('domain');
@@ -199,6 +206,33 @@ if (模式框) {
   const r2 = await 发消息({ type: 'push', domain: 当前域 });
   if (r2 && r2.ok) 设状态(`✅ 已加入白名单并推送 ${r2.data.count} 条 Cookie`);
   else 设状态('❌ ' + ((r2 && r2.error) || '推送失败'), true);
+});
+
+绑定('pushDom', async () => {
+  if (!当前域 || !当前网址 || 当前标签ID === null) {
+    return 设状态('当前标签不是普通网页，无法采集 DOM', true);
+  }
+  const 获权 = await 申请站点权限(当前域);
+  if (!获权) return 设状态('❌ 未授予该站点页面读取权限', true);
+  const kind = (取元素('domKind') && 取元素('domKind').value) || 'chapter';
+  设状态('正在采集并推送已渲染 DOM…');
+  const r = await 发消息({
+    type: 'pushDom',
+    tabId: 当前标签ID,
+    url: 当前网址,
+    title: 当前标题,
+    kind,
+  });
+  if (r && r.ok) {
+    const meta = (r.data && r.data.extract_meta) || {};
+    if (kind === 'chapter' && typeof meta['有效字数'] === 'number') {
+      设状态(`✅ 已推送 DOM：抽到 ${meta['有效字数']} 字 / ${meta['段落数'] || 0} 段（可在拾卷扩展页查看）`);
+    } else {
+      设状态(`✅ 已推送 ${kind} 页面 DOM（${r.data.domain || 当前域}）`);
+    }
+  } else {
+    设状态('❌ ' + ((r && r.error) || 'DOM 推送失败'), true);
+  }
 });
 
 绑定('save', async () => {

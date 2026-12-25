@@ -47,6 +47,44 @@ def 规范化MSI版本(ver: str) -> str:
     return ".".join(nums[:4])
 
 
+def _注册表查安装目录(关键词: str) -> List[str]:
+    """只读查询 Windows 卸载注册表中的已安装软件目录 (兼容 64/32 位与当前用户)。"""
+    if sys.platform != "win32":
+        return []
+    hits: List[str] = []
+    try:
+        import winreg
+    except ImportError:
+        return hits
+    roots = (
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+    )
+    kw = 关键词.lower()
+    for hive, subkey in roots:
+        try:
+            with winreg.OpenKey(hive, subkey) as key:
+                count = winreg.QueryInfoKey(key)[0]
+                for i in range(count):
+                    try:
+                        name = winreg.EnumKey(key, i)
+                        with winreg.OpenKey(key, name) as item:
+                            display, _ = winreg.QueryValueEx(item, "DisplayName")
+                            if kw not in str(display).lower():
+                                continue
+                            loc, _ = winreg.QueryValueEx(item, "InstallLocation")
+                            loc_str = str(loc or "").strip().strip('"')
+                            if loc_str and os.path.isdir(loc_str) and loc_str not in hits:
+                                hits.append(loc_str)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return hits
+
+
 def 查找ISCC() -> Optional[str]:
     候选 = [
         shutil.which("ISCC"),
@@ -54,7 +92,12 @@ def 查找ISCC() -> Optional[str]:
         r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
         r"C:\Program Files\Inno Setup 6\ISCC.exe",
         os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Inno Setup 6", "ISCC.exe"),
+        r"C:\Program Files (x86)\Inno Setup 7\ISCC.exe",
+        r"C:\Program Files\Inno Setup 7\ISCC.exe",
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Inno Setup 7", "ISCC.exe"),
     ]
+    for loc in _注册表查安装目录("Inno Setup"):
+        候选.append(os.path.join(loc, "ISCC.exe"))
     for p in 候选:
         if p and os.path.isfile(p):
             return p
@@ -66,6 +109,9 @@ def 查找WiX() -> Optional[str]:
         shutil.which("wix"),
         os.path.join(os.path.expanduser("~"), ".dotnet", "tools", "wix.exe"),
     ]
+    for loc in _注册表查安装目录("WiX"):
+        候选.append(os.path.join(loc, "wix.exe"))
+        候选.append(os.path.join(loc, "bin", "wix.exe"))
     for p in 候选:
         if p and os.path.isfile(p):
             return p

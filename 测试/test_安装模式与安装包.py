@@ -183,12 +183,23 @@ class Test安装包脚本与构建驱动(unittest.TestCase):
         mod = _load_build_installer()
         self.assertEqual(mod.规范化MSI版本("v2.8.3-beta"), "2.8.3")
         self.assertEqual(mod.规范化MSI版本("2.9"), "2.9.0")
+        self.assertTrue(callable(mod._注册表查安装目录))
         with tempfile.TemporaryDirectory() as td:
             sample = Path(td) / "demo.msi"
             sample.write_bytes(b"shijuan-msi-payload")
             sha_path = mod.写SHA256(sample)
             expected = hashlib.sha256(b"shijuan-msi-payload").hexdigest().lower()
             self.assertEqual(sha_path.read_text(encoding="ascii").strip(), f"{expected}  demo.msi")
+
+    def test_浏览器插件包含DOM中继权限与按钮(self):
+        manifest = (_ROOT / "插件" / "manifest.json").read_text(encoding="utf-8")
+        popup_html = (_ROOT / "插件" / "popup.html").read_text(encoding="utf-8")
+        popup_js = (_ROOT / "插件" / "popup.js").read_text(encoding="utf-8")
+        bg_js = (_ROOT / "插件" / "background.js").read_text(encoding="utf-8")
+        self.assertIn('"scripting"', manifest)
+        self.assertIn('id="pushDom"', popup_html)
+        self.assertIn("type: 'pushDom'", popup_js)
+        self.assertIn("调接口('/dom'", bg_js)
 
 
 if __name__ == "__main__":
