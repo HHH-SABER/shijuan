@@ -21,6 +21,9 @@ import copy
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
+import threading
 import time
 from typing import Optional
 
@@ -119,6 +122,7 @@ def 系统总览(request: Request, k: Optional[str] = None,
     res = {
         '版本': _读版本号(),
         '形态': 形态,
+        '本机': _是否本机请求(request),
         '统计': {
             '任务总数': len(任务快照列表),
             '运行中': 运行数,
@@ -135,7 +139,8 @@ def 系统总览(request: Request, k: Optional[str] = None,
     }
     if _是否本机请求(request):
         res['路径'] = {
-            '输出目录': get_default_output_dir(),
+            '输出目录': str(偏好.get('默认输出目录') or get_default_output_dir()),
+            '默认输出目录': get_default_output_dir(),
             '状态根': get_state_root(),
         }
     return res
@@ -565,6 +570,16 @@ def 更新设置(body: dict, request: Request, k: Optional[str] = None,
                 val = max(1, min(32, int(val)))
             if key == '默认延迟':
                 val = max(0.0, min(60.0, float(val)))
+            if key == '默认输出目录':
+                if not _是否本机请求(request):
+                    raise HTTPException(status_code=403, detail='默认输出目录仅限本机修改')
+                val = str(val or '').strip()
+                if '://' in val:
+                    raise HTTPException(status_code=400, detail='默认输出目录必须为本地文件夹路径')
+                if val and os.path.isfile(val):
+                    raise HTTPException(status_code=400, detail='默认输出目录不能指向已有文件')
+                if not val:
+                    val = get_default_output_dir()
             _pref.设置(key, val)
 
     远控入参 = body.get('远控配置') or body.get('remote')
@@ -581,3 +596,302 @@ def 更新设置(body: dict, request: Request, k: Optional[str] = None,
     最新偏好 = _取界面偏好全部()
     _事件总线.发布('settings_updated', 最新偏好)
     return {'ok': True, '偏好': 最新偏好}
+
+
+# ---------------------------------------------------------------- 9. 书库自定义分组持久化
+_书库分组锁 = threading.Lock()
+
+
+def _书库分组路径() -> Path:
+    return Path(get_state_root()) / '数据' / '书库分组.json'
+
+
+def 读全部书库分组() -> dict:
+    """读取书库自定义分组数据 ({分组列表: [...], 书籍分组: {book_id: group}})。"""
+    p = _书库分组路径()
+    default = {'分组列表': [], '书籍分组': {}}
+    if not p.is_file():
+        return default
+    try:
+        raw = json.loads(p.read_text(encoding='utf-8'))
+        if not isinstance(raw, dict):
+            return default
+        groups = []
+        seen = set()
+        for g in (raw.get('分组列表') or []):
+            name = str(g or '').strip()
+            if name and name not in seen:
+                seen.add(name)
+                groups.append(name)
+        book_map = {}
+        for bid, g in (raw.get('书籍分组') or {}).items():
+            b = str(bid or '').strip()
+            gn = str(g or '').strip()
+            if b and gn:
+                book_map[b] = gn
+                if gn not in seen:
+                    seen.add(gn)
+                    groups.append(gn)
+        return {'分组列表': groups, '书籍分组': book_map}
+    except Exception as e:
+        _log.debug(f'读取书库分组失败 ({p}): {type(e).__name__}: {e}')
+        return default
+
+
+def _写书库分组(data: dict) -> dict:
+    """原子落盘书库自定义分组配置 (tmp + os.replace + 跨进程写锁)。"""
+    groups = []
+    seen = set()
+    for g in (data.get('分组列表') or []):
+        name = str(g or '').strip()
+        if name and name not in seen:
+            seen.add(name)
+            groups.append(name)
+    book_map = {}
+    for bid, g in (data.get('书籍分组') or {}).items():
+        b = str(bid or '').strip()
+        gn = str(g or '').strip()
+        if b and gn and gn in seen:
+            book_map[b] = gn
+    cleaned = {'分组列表': groups, '书籍分组': book_map}
+    p = _书库分组路径().resolve()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f'{p.name}.tmp.{os.getpid()}.{threading.get_ident()}')
+    payload = json.dumps(cleaned, ensure_ascii=False, indent=2) + '\n'
+    try:
+        from 文件锁 import 写锁
+        with 写锁(str(p)):
+            tmp.write_text(payload, encoding='utf-8')
+            os.replace(tmp, p)
+    except ImportError:
+        tmp.write_text(payload, encoding='utf-8')
+        os.replace(tmp, p)
+    return cleaned
+
+
+@router.get('/library/groups')
+def 获取书库分组(k: Optional[str] = None,
+           authorization: Optional[str] = Header(default=None)):
+    _鉴权(k, authorization)
+    return 读全部书库分组()
+
+
+@router.post('/library/groups')
+def 新建书库分组(body: dict, k: Optional[str] = None,
+           authorization: Optional[str] = Header(default=None)):
+    _鉴权(k, authorization)
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail='请求体须为 JSON 对象')
+    name = str(body.get('name', body.get('名称', '')) or '').strip()
+    if not name or len(name) > 40:
+        raise HTTPException(status_code=400, detail='分组名称需为 1~40 个字符')
+    with _书库分组锁:
+        data = 读全部书库分组()
+        if name not in data['分组列表']:
+            data['分组列表'].append(name)
+        saved = _写书库分组(data)
+    _事件总线.发布('library_groups_updated', {'action': 'create', 'name': name})
+    return {'ok': True, **saved}
+
+
+@router.put('/library/groups/rename')
+def 重命名书库分组(body: dict, k: Optional[str] = None,
+            authorization: Optional[str] = Header(default=None)):
+    _鉴权(k, authorization)
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail='请求体须为 JSON 对象')
+    old_name = str(body.get('old_name', '') or '').strip()
+    new_name = str(body.get('new_name', '') or '').strip()
+    if not old_name or not new_name or len(new_name) > 40:
+        raise HTTPException(status_code=400, detail='请提供有效的原分组名与新分组名 (1~40 字符)')
+    with _书库分组锁:
+        data = 读全部书库分组()
+        if old_name not in data['分组列表']:
+            raise HTTPException(status_code=404, detail='原分组不存在')
+        data['分组列表'] = [new_name if g == old_name else g for g in data['分组列表']]
+        for bid, g in list(data['书籍分组'].items()):
+            if g == old_name:
+                data['书籍分组'][bid] = new_name
+        saved = _写书库分组(data)
+    _事件总线.发布('library_groups_updated', {'action': 'rename', 'old': old_name, 'new': new_name})
+    return {'ok': True, **saved}
+
+
+@router.delete('/library/groups/{group_name}')
+def 删除书库分组(group_name: str, k: Optional[str] = None,
+           authorization: Optional[str] = Header(default=None)):
+    """删除分组标签 (不会删除任何本地书文件，原组内书籍自动归为未分组)。"""
+    _鉴权(k, authorization)
+    name = (group_name or '').strip()
+    if not name:
+        raise HTTPException(status_code=400, detail='分组名不能为空')
+    with _书库分组锁:
+        data = 读全部书库分组()
+        if name not in data['分组列表']:
+            raise HTTPException(status_code=404, detail='分组不存在')
+        data['分组列表'] = [g for g in data['分组列表'] if g != name]
+        data['书籍分组'] = {bid: g for bid, g in data['书籍分组'].items() if g != name}
+        saved = _写书库分组(data)
+    _事件总线.发布('library_groups_updated', {'action': 'delete', 'name': name})
+    return {'ok': True, **saved}
+
+
+@router.put('/library/books/{book_id}/group')
+def 设置书籍分组(book_id: str, body: dict, k: Optional[str] = None,
+           authorization: Optional[str] = Header(default=None)):
+    _鉴权(k, authorization)
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail='请求体须为 JSON 对象')
+    bid = (book_id or '').strip()
+    if not bid:
+        raise HTTPException(status_code=400, detail='缺少 book_id')
+    group = str(body.get('group', body.get('分组', '')) or '').strip()
+    if len(group) > 40:
+        raise HTTPException(status_code=400, detail='分组名不得超过 40 个字符')
+    with _书库分组锁:
+        data = 读全部书库分组()
+        if group:
+            if group not in data['分组列表']:
+                data['分组列表'].append(group)
+            data['书籍分组'][bid] = group
+        else:
+            data['书籍分组'].pop(bid, None)
+        saved = _写书库分组(data)
+    _事件总线.发布('library_groups_updated', {'action': 'assign', 'book_id': bid, 'group': group})
+    return {'ok': True, 'book_id': bid, 'group': group, **saved}
+
+
+@router.post('/library/books/batch-group')
+def 批量设置书籍分组(body: dict, k: Optional[str] = None,
+             authorization: Optional[str] = Header(default=None)):
+    _鉴权(k, authorization)
+    if not isinstance(body, dict) or not isinstance(body.get('book_ids'), list):
+        raise HTTPException(status_code=400, detail='请提供 book_ids 列表')
+    group = str(body.get('group', body.get('分组', '')) or '').strip()
+    if len(group) > 40:
+        raise HTTPException(status_code=400, detail='分组名不得超过 40 个字符')
+    ids = [str(x).strip() for x in body['book_ids'] if str(x or '').strip()]
+    with _书库分组锁:
+        data = 读全部书库分组()
+        if group and group not in data['分组列表']:
+            data['分组列表'].append(group)
+        for bid in ids:
+            if group:
+                data['书籍分组'][bid] = group
+            else:
+                data['书籍分组'].pop(bid, None)
+        saved = _写书库分组(data)
+    _事件总线.发布('library_groups_updated', {'action': 'batch_assign', 'count': len(ids), 'group': group})
+    return {'ok': True, 'count': len(ids), 'group': group, **saved}
+
+
+# ---------------------------------------------------------------- 10. 仅本机原生文件操作
+def _弹出本地目录选择框(initial_dir: str = '') -> str:
+    """用标准库 tkinter 弹出原生目录选择器 (仅在无 pywebview 桥接时作为本机回退)。"""
+    start_dir = initial_dir if (initial_dir and os.path.isdir(initial_dir)) else get_default_output_dir()
+    import tkinter as tk
+    from tkinter import filedialog
+    root = tk.Tk()
+    try:
+        root.withdraw()
+        try:
+            root.attributes('-topmost', True)
+        except Exception as e:
+            _log.debug(f'设置目录框置顶失败(忽略): {type(e).__name__}: {e}')
+        chosen = filedialog.askdirectory(initialdir=start_dir, title='选择输出目录')
+        return str(chosen or '').strip()
+    finally:
+        root.destroy()
+
+
+def _打开本地路径(target_path: str) -> dict:
+    """安全地在系统文件管理器中打开本地目录或选中已有文件 (绝不执行程序或外部协议)。"""
+    raw = str(target_path or '').strip()
+    if not raw:
+        raw = str(_取界面偏好全部().get('默认输出目录') or get_default_output_dir())
+    if '://' in raw:
+        raise HTTPException(status_code=400, detail='仅允许打开本地文件系统路径')
+    resolved = Path(raw).expanduser().resolve()
+    if not resolved.exists():
+        # 若文件尚未落盘但上级目录存在，则打开上级目录
+        if resolved.parent.exists():
+            resolved = resolved.parent
+        else:
+            fallback = Path(get_default_output_dir()).resolve()
+            fallback.mkdir(parents=True, exist_ok=True)
+            resolved = fallback
+    is_file = resolved.is_file()
+    target_dir = resolved.parent if is_file else resolved
+    try:
+        if sys.platform == 'win32':
+            if is_file:
+                subprocess.Popen(['explorer.exe', f'/select,{resolved}'])
+            else:
+                os.startfile(str(target_dir))  # type: ignore[attr-defined]
+        elif sys.platform == 'darwin':
+            args = ['open', '-R', str(resolved)] if is_file else ['open', str(target_dir)]
+            subprocess.Popen(args)
+        else:
+            subprocess.Popen(['xdg-open', str(target_dir)])
+    except Exception as e:
+        _log.debug(f'打开本地文件管理器失败 ({resolved}): {type(e).__name__}: {e}')
+        raise HTTPException(status_code=500, detail=f'打开文件夹失败: {e}')
+    return {'ok': True, 'path': str(resolved), 'selected_file': is_file}
+
+
+@router.post('/local/pick-folder')
+def 本机选择目录(request: Request, body: Optional[dict] = None,
+           k: Optional[str] = None,
+           authorization: Optional[str] = Header(default=None)):
+    _鉴权(k, authorization)
+    if not _是否本机请求(request):
+        raise HTTPException(status_code=403, detail='仅本机桌面端支持调用目录选择器')
+    payload = body if isinstance(body, dict) else {}
+    initial_dir = str(payload.get('initial_dir', '') or '').strip()
+    if '://' in initial_dir:
+        raise HTTPException(status_code=400, detail='initial_dir 必须为本地路径')
+    try:
+        chosen = _弹出本地目录选择框(initial_dir)
+        return {'ok': True, 'path': chosen, 'cancelled': not bool(chosen)}
+    except Exception as e:
+        _log.debug(f'调用本机目录选择器失败: {type(e).__name__}: {e}')
+        return {'ok': False, 'path': '', 'cancelled': False, 'error': str(e)}
+
+
+@router.post('/local/open-folder')
+def 本机打开目录(request: Request, body: Optional[dict] = None,
+           k: Optional[str] = None,
+           authorization: Optional[str] = Header(default=None)):
+    """在本机资源管理器中打开任务目标文件夹、书籍所在位置或指定本地目录。"""
+    _鉴权(k, authorization)
+    if not _是否本机请求(request):
+        raise HTTPException(status_code=403, detail='仅本机桌面端支持打开本地文件夹')
+    payload = body if isinstance(body, dict) else {}
+    book_id = str(payload.get('book_id', '') or '').strip()
+    task_id = str(payload.get('task_id', '') or '').strip()
+    raw_path = str(payload.get('path', '') or '').strip()
+
+    if book_id:
+        from .服务 import _按id查书, _按id查漫画
+        item = _按id查书(book_id) or _按id查漫画(book_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail='书籍不存在')
+        return _打开本地路径(item['路径'])
+
+    if task_id:
+        from .服务 import _任务管理器
+        task = _任务管理器().get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail='任务不存在')
+        target = ''
+        if getattr(task, 'output_file', ''):
+            fp = Path(task.output_file)
+            if fp.exists():
+                target = str(fp)
+            elif fp.parent.exists():
+                target = str(fp.parent)
+        if not target and getattr(task, 'output_dir', ''):
+            target = str(task.output_dir)
+        return _打开本地路径(target)
+
+    return _打开本地路径(raw_path)

@@ -391,52 +391,133 @@ def _要求鉴权(k: Optional[str] = None, authorization: Optional[str] = Header
 
 
 # ---------------------------------------------------------------- 书架
+def _额外扫描根目录(默认目录: str) -> list:
+    """在非单测隔离态下，附带扫描偏好默认输出目录与书架/任务中记录的自定义目录。"""
+    import _path_utils as _pu
+    dirs = [默认目录]
+    seen = {os.path.normcase(os.path.abspath(默认目录))}
+
+    def _add(d: str):
+        if not d or not isinstance(d, str):
+            return
+        d_clean = d.strip()
+        if not d_clean or not os.path.isdir(d_clean):
+            return
+        key = os.path.normcase(os.path.abspath(d_clean))
+        if key not in seen:
+            seen.add(key)
+            dirs.append(os.path.abspath(d_clean))
+
+    # 隔离护栏: 单测仅 mock 本模块 get_default_output_dir 时不混入本机真实数据
+    try:
+        真实默认 = _pu.get_default_output_dir()
+        if os.path.normcase(os.path.abspath(默认目录)) != os.path.normcase(os.path.abspath(真实默认)):
+            return dirs
+    except Exception as _e:
+        _dbg("远控服务", f'校验真实默认输出目录失败: {type(_e).__name__}: {_e}')
+        return dirs
+
+    try:
+        import 界面偏好 as _pref
+        _add(_pref.取("默认输出目录", ""))
+    except Exception as _e:
+        _dbg("远控服务", f'读取偏好默认输出目录失败: {type(_e).__name__}: {_e}')
+
+    try:
+        from 书架 import 列出 as _书架列出
+        for it in _书架列出():
+            out = (it.get("输出文件") or "").strip()
+            if not out:
+                continue
+            p = Path(out)
+            if p.is_file():
+                _add(str(p.parent))
+            elif p.is_dir():
+                _add(str(p.parent.parent if p.parent.name == "漫画" else p.parent))
+    except Exception as _e:
+        _dbg("远控服务", f'读取书架自定义目录失败: {type(_e).__name__}: {_e}')
+
+    try:
+        if _task_manager is not None:
+            with _task_manager._lock:
+                snap = list(_task_manager.tasks.values())
+            for t in snap:
+                if getattr(t, "output_dir", None):
+                    _add(t.output_dir)
+                if getattr(t, "output_file", None):
+                    fp = Path(t.output_file)
+                    if fp.is_file():
+                        _add(str(fp.parent))
+    except Exception as _e:
+        _dbg("远控服务", f'读取任务自定义目录失败: {type(_e).__name__}: {_e}')
+
+    return dirs
+
+
 def _扫结果目录() -> list:
-    """扫 抓取结果/*.txt → [{id, 标题, 路径, 大小, 修改时间}]
+    """扫默认与自定义输出目录中的 *.txt → [{id, 标题, 路径, 大小, 修改时间}]
 
     id = 绝对路径 md5 前 12 位 (稳定且不泄露文件系统结构)。
     """
     out_dir = get_default_output_dir()
     items = []
-    try:
-        names = sorted(os.listdir(out_dir))
-    except OSError:
-        return items
-    for name in names:
-        if not name.lower().endswith(".txt"):
-            continue
-        if "质检报告" in name:
-            continue   # 质检汇总报告不是书 (生成质检汇总报告 的产物)
-        path = os.path.join(out_dir, name)
-        if not os.path.isfile(path):
-            continue
+    seen_files = set()
+    for root_dir in _额外扫描根目录(out_dir):
         try:
-            st = os.stat(path)
+            names = sorted(os.listdir(root_dir))
         except OSError:
             continue
-        items.append({
-            "id": hashlib.md5(os.path.abspath(path).encode("utf-8")).hexdigest()[:12],
-            "标题": name[:-4],
-            "文件": name,
-            "路径": os.path.abspath(path),
-            "大小": st.st_size,
-            "修改时间": int(st.st_mtime),
-        })
+        for name in names:
+            if not name.lower().endswith(".txt"):
+                continue
+            if "质检报告" in name:
+                continue   # 质检汇总报告不是书 (生成质检汇总报告 的产物)
+            path = os.path.join(root_dir, name)
+            if not os.path.isfile(path):
+                continue
+            abs_path = os.path.abspath(path)
+            norm_key = os.path.normcase(abs_path)
+            if norm_key in seen_files:
+                continue
+            try:
+                st = os.stat(abs_path)
+            except OSError:
+                continue
+            seen_files.add(norm_key)
+            items.append({
+                "id": hashlib.md5(abs_path.encode("utf-8")).hexdigest()[:12],
+                "标题": name[:-4],
+                "文件": name,
+                "路径": abs_path,
+                "大小": st.st_size,
+                "修改时间": int(st.st_mtime),
+            })
     return items
 
 
-def _书架标题映射() -> dict:
-    """书架.json 的 {输出文件名: 标题} — 丰富文件名之外的真实书名"""
-    mapping = {}
+def _书架元信息映射() -> dict:
+    """书架.json 的 {按路径/按文件名: {标题, 来源域}} — 供书库展示真实书名与来源站点"""
+    from urllib.parse import urlsplit
+    按路径, 按文件名 = {}, {}
     try:
         from 书架 import 列出
         for it in 列出():
             f = (it.get("输出文件") or "").strip()
-            if f:
-                mapping[os.path.basename(f)] = it.get("标题") or ""
+            if not f:
+                continue
+            u = (it.get("目录URL") or "").strip()
+            域 = (urlsplit(u).netloc or "").lower() if u else ""
+            meta = {"标题": it.get("标题") or "", "来源域": 域}
+            按路径[os.path.normcase(os.path.abspath(f))] = meta
+            按文件名[os.path.basename(f)] = meta
     except Exception as _e:
         _dbg("远控服务", f'裸 except 吞异常: {type(_e).__name__}: {_e}')
-    return mapping
+    return {"按路径": 按路径, "按文件名": 按文件名}
+
+
+def _书架标题映射() -> dict:
+    """兼容旧调用: 书架.json 的 {输出文件名: 标题}"""
+    return {k: v.get("标题", "") for k, v in _书架元信息映射()["按文件名"].items()}
 
 
 def _漫画目录表() -> dict:
@@ -457,55 +538,62 @@ def _漫画目录表() -> dict:
 
 
 def _扫漫画目录() -> list:
-    """扫 抓取结果/漫画/* → [{id, 标题, 品类, 话数, 页数, 大小, 修改时间, 可追更, ...}]"""
-    manga_root = Path(get_default_output_dir()) / "漫画"
-    if not manga_root.is_dir():
-        return []
+    """扫 默认与自定义输出目录/漫画/* → [{id, 标题, 品类, 话数, 页数, 大小, 修改时间, 可追更, ...}]"""
+    roots = _额外扫描根目录(get_default_output_dir())
     import 漫画导出
     映射 = _漫画目录表()
     items = []
-    try:
-        dirs = sorted((d for d in manga_root.iterdir() if d.is_dir()),
-                      key=lambda p: p.name)
-    except OSError:
-        return []
-    for d in dirs:
+    seen_dirs = set()
+    for base_dir in roots:
+        manga_root = Path(base_dir) / "漫画"
+        if not manga_root.is_dir():
+            continue
         try:
-            话s = 漫画导出.找话目录(d)
+            dirs = sorted((d for d in manga_root.iterdir() if d.is_dir()),
+                          key=lambda p: p.name)
         except OSError:
             continue
-        if not 话s:
-            continue
-        页数 = 0
-        大小 = 0
-        mtimes = [d.stat().st_mtime]
-        for h in 话s:
+        for d in dirs:
+            abs_path = os.path.abspath(str(d))
+            norm_key = os.path.normcase(abs_path)
+            if norm_key in seen_dirs:
+                continue
             try:
-                mtimes.append(h.stat().st_mtime)
-                页列表 = 漫画导出.列页(h)
-                页数 += len(页列表)
-                大小 += sum(p.stat().st_size for p in 页列表)
+                话s = 漫画导出.找话目录(d)
             except OSError:
                 continue
-        if 页数 <= 0:
-            continue
-        abs_path = os.path.abspath(str(d))
-        entry = (映射["路径表"].get(os.path.normcase(abs_path))
-                 or 映射["标题表"].get(d.name) or {})
-        目录url = (entry.get("目录URL") or "").strip()
-        items.append({
-            "id": "manga_" + hashlib.md5(abs_path.encode("utf-8")).hexdigest()[:12],
-            "标题": (entry.get("标题") or d.name),
-            "品类": "漫画",
-            "话数": len(话s),
-            "页数": 页数,
-            "大小": 大小,
-            "修改时间": int(max(mtimes)),
-            "可追更": bool(目录url),
-            "路径": abs_path,
-            "目录URL": 目录url,
-            "品类参数": entry.get("品类参数"),
-        })
+            if not 话s:
+                continue
+            页数 = 0
+            大小 = 0
+            mtimes = [d.stat().st_mtime]
+            for h in 话s:
+                try:
+                    mtimes.append(h.stat().st_mtime)
+                    页列表 = 漫画导出.列页(h)
+                    页数 += len(页列表)
+                    大小 += sum(p.stat().st_size for p in 页列表)
+                except OSError:
+                    continue
+            if 页数 <= 0:
+                continue
+            seen_dirs.add(norm_key)
+            entry = (映射["路径表"].get(norm_key)
+                     or 映射["标题表"].get(d.name) or {})
+            目录url = (entry.get("目录URL") or "").strip()
+            items.append({
+                "id": "manga_" + hashlib.md5(abs_path.encode("utf-8")).hexdigest()[:12],
+                "标题": (entry.get("标题") or d.name),
+                "品类": "漫画",
+                "话数": len(话s),
+                "页数": 页数,
+                "大小": 大小,
+                "修改时间": int(max(mtimes)),
+                "可追更": bool(目录url),
+                "路径": abs_path,
+                "目录URL": 目录url,
+                "品类参数": entry.get("品类参数"),
+            })
     return items
 
 
@@ -705,7 +793,22 @@ def 创建任务(body: dict, request: Request, k: Optional[str] = None,
             raise HTTPException(status_code=403, detail="仅本机允许自定义 output_dir")
         if not isinstance(body["output_dir"], str):
             raise HTTPException(status_code=400, detail="output_dir 须为字符串")
-        extra_kw["output_dir"] = body["output_dir"].strip()
+        out_val = body["output_dir"].strip()
+        if "://" in out_val or (out_val and os.path.isfile(out_val)):
+            raise HTTPException(status_code=400, detail="output_dir 须为合法的本地目录路径")
+        if out_val:
+            extra_kw["output_dir"] = out_val
+    else:
+        try:
+            import 界面偏好 as _pref
+            pref_dir = str(_pref.取("默认输出目录", "") or "").strip()
+            if pref_dir and os.path.isdir(pref_dir) and (
+                os.path.normcase(os.path.abspath(pref_dir))
+                != os.path.normcase(os.path.abspath(get_default_output_dir()))
+            ):
+                extra_kw["output_dir"] = pref_dir
+        except Exception as _e:
+            _dbg("远控服务", f'读取偏好默认输出目录失败(忽略): {type(_e).__name__}: {_e}')
 
     try:
         task_id = _任务管理器().create_task(
@@ -748,6 +851,7 @@ def _任务快照(t) -> dict:
         "id": t.task_id, "url": t.url, "标题": t.title,
         "状态": t.status, "进度": [t.progress_current, t.progress_total],
         "错误": t.error, "输出文件": t.output_file,
+        "输出目录": getattr(t, "output_dir", None) or "",
         "耗时秒": 耗时,
         "增量跳过": m.incremental_skipped if m else 0,
         "品类": getattr(t, '品类', '小说'),
@@ -796,6 +900,9 @@ def 重试任务(task_id: str, body: Optional[dict] = None,
         raise HTTPException(status_code=409, detail="任务正在运行中，不能重试")
     payload = body if isinstance(body, dict) else {}
     品类 = getattr(task, "品类", "小说")
+    retry_kw = {}
+    if getattr(task, "output_dir", None):
+        retry_kw["output_dir"] = task.output_dir
     new_id = mgr.create_task(
         url=task.url,
         mode=str(payload.get("mode", "full") or "full"),
@@ -804,6 +911,7 @@ def 重试任务(task_id: str, body: Optional[dict] = None,
         unique_title=False if 品类 != "漫画" else True,
         incremental=bool(payload.get("incremental", False)),
         品类=品类,
+        **retry_kw,
     )
     _事件总线.发布("task_retried", {"old_task_id": task_id, "task_id": new_id})
     return {"ok": True, "task_id": new_id}
@@ -1218,23 +1326,35 @@ def 阅读页(book_id: str, k: Optional[str] = None,
 @app.get("/api/v1/books")
 def 书架列表(k: Optional[str] = None, authorization: Optional[str] = Header(default=None)):
     _要求鉴权(k, authorization)
+    from urllib.parse import urlsplit
+    from .管理路由 import 读全部书库分组
     items = _扫结果目录()
-    标题表 = _书架标题映射()
+    元信息 = _书架元信息映射()
+    分组数据 = 读全部书库分组()
+    书籍分组 = 分组数据.get("书籍分组") or {}
     for it in items:
-        真名 = 标题表.get(it["文件"])
-        if 真名:
-            it["标题"] = 真名
+        abs_key = os.path.normcase(os.path.abspath(it["路径"]))
+        meta = 元信息["按路径"].get(abs_key) or 元信息["按文件名"].get(it["文件"]) or {}
+        if meta.get("标题"):
+            it["标题"] = meta["标题"]
         it["品类"] = "小说"
+        it["目录名"] = Path(it["路径"]).parent.name
+        it["来源域"] = meta.get("来源域", "")
+        it["分组"] = 书籍分组.get(it["id"], "")
         it.pop("路径", None)   # 不向客户端泄露服务器路径
     manga_items = _扫漫画目录()
     for m in manga_items:
+        mp = Path(m["路径"])
+        m["目录名"] = mp.parent.parent.name if mp.parent.name == "漫画" else mp.parent.name
+        m_url = (m.get("目录URL") or "").strip()
+        m["来源域"] = (urlsplit(m_url).netloc or "").lower() if m_url else ""
+        m["分组"] = 书籍分组.get(m["id"], "")
         m.pop("路径", None)
         m.pop("目录URL", None)
         m.pop("品类参数", None)
         items.append(m)
-    if manga_items:
-        items.sort(key=lambda x: x.get("修改时间", 0), reverse=True)
-    return {"书籍": items}
+    items.sort(key=lambda x: x.get("修改时间", 0), reverse=True)
+    return {"书籍": items, "分组列表": 分组数据.get("分组列表") or []}
 
 
 @app.get("/manga/{manga_id}")

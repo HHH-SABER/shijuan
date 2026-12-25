@@ -66,6 +66,64 @@ export function buildAuthedUrl(path: string): string {
   return token ? `${path}${sep}k=${encodeURIComponent(token)}` : path
 }
 
+export interface DesktopBridge {
+  pick_folder?: (initialDir?: string) => Promise<string> | string
+  open_in_explorer?: (targetPath?: string) => Promise<{ ok?: boolean; path?: string; error?: string }> | { ok?: boolean; path?: string; error?: string }
+  get_runtime_info?: () => Promise<Record<string, any>> | Record<string, any>
+}
+
+declare global {
+  interface Window {
+    pywebview?: {
+      api?: DesktopBridge
+    }
+  }
+}
+
+export async function pickLocalFolder(initialDir = ''): Promise<string> {
+  const bridge = window.pywebview?.api
+  if (bridge && typeof bridge.pick_folder === 'function') {
+    try {
+      const picked = await bridge.pick_folder(initialDir)
+      if (typeof picked === 'string') return picked.trim()
+    } catch {
+      // fall back to local FastAPI endpoint
+    }
+  }
+  const res = await apiFetch('/api/v1/admin/local/pick-folder', {
+    method: 'POST',
+    body: JSON.stringify({ initial_dir: initialDir }),
+  })
+  if (res?.ok === false && res?.error) {
+    throw new Error(String(res.error))
+  }
+  return String(res?.path || '').trim()
+}
+
+export async function openLocalFolder(opts: {
+  taskId?: string
+  bookId?: string
+  path?: string
+}): Promise<{ ok: boolean; path?: string; selected_file?: boolean }> {
+  try {
+    return await apiFetch('/api/v1/admin/local/open-folder', {
+      method: 'POST',
+      body: JSON.stringify({
+        task_id: opts.taskId || '',
+        book_id: opts.bookId || '',
+        path: opts.path || '',
+      }),
+    })
+  } catch (err) {
+    const bridge = window.pywebview?.api
+    if (opts.path && bridge && typeof bridge.open_in_explorer === 'function') {
+      const res = await bridge.open_in_explorer(opts.path)
+      if (res?.ok) return { ok: true, path: res.path }
+    }
+    throw err
+  }
+}
+
 export interface TaskSnapshot {
   id: string
   url: string
@@ -74,6 +132,7 @@ export interface TaskSnapshot {
   进度: [number, number]
   错误: string
   输出文件: string
+  输出目录?: string
   耗时秒: number
   增量跳过: number
   品类: string
@@ -87,6 +146,12 @@ export interface BookItem {
   修改时间?: number
   品类?: string
   章节数?: number
+  话数?: number
+  页数?: number
+  可追更?: boolean
+  分组?: string
+  目录名?: string
+  来源域?: string
 }
 
 export interface PurifyRule {

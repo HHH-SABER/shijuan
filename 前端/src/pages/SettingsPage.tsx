@@ -1,6 +1,6 @@
-import React, { useState } from 'react'
-import { Check, Copy, Languages, Monitor, Moon, Save, Sparkles, Sun } from 'lucide-react'
-import { apiFetch } from '../api'
+import React, { useEffect, useState } from 'react'
+import { Check, Copy, FolderOpen, Languages, Monitor, Moon, Save, Sparkles, Sun } from 'lucide-react'
+import { apiFetch, openLocalFolder, pickLocalFolder } from '../api'
 import { Locale } from '../i18n'
 
 export type ThemeChoice = 'system' | 'light' | 'dark'
@@ -14,6 +14,7 @@ interface SettingsPageProps {
   motionEnabled: boolean
   onMotionChange: (flag: boolean) => void
   overview: any
+  onRefresh?: () => void
   notify: (msg: string, tone?: 'ok' | 'err') => void
 }
 
@@ -26,36 +27,56 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   motionEnabled,
   onMotionChange,
   overview,
+  onRefresh,
   notify,
 }) => {
   const pref = overview?.偏好 || {}
+  const isLocal = overview?.本机 !== false
   const [threads, setThreads] = useState<number>(pref.默认线程 || 4)
   const [delay, setDelay] = useState<number>(pref.默认延迟 ?? 0.5)
   const [defaultEpub, setDefaultEpub] = useState<boolean>(Boolean(pref.默认导出EPUB))
+  const [outputDir, setOutputDir] = useState<string>(String(pref.默认输出目录 || overview?.路径?.输出目录 || ''))
   const [copied, setCopied] = useState(false)
   const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    const dir = String(overview?.偏好?.默认输出目录 || overview?.路径?.输出目录 || '')
+    if (dir) setOutputDir(dir)
+  }, [overview])
 
   async function savePrefs() {
     setSaving(true)
     try {
+      const prefPayload: Record<string, any> = {
+        语言: locale,
+        主题: theme,
+        动效: motionEnabled,
+        默认线程: Number(threads) || 4,
+        默认延迟: Math.max(0, Number(delay) || 0),
+        默认导出EPUB: defaultEpub,
+      }
+      if (isLocal && outputDir.trim()) {
+        prefPayload.默认输出目录 = outputDir.trim()
+      }
       await apiFetch('/api/v1/admin/settings', {
         method: 'PUT',
-        body: JSON.stringify({
-          偏好: {
-            语言: locale,
-            主题: theme,
-            动效: motionEnabled,
-            默认线程: Number(threads) || 4,
-            默认延迟: Math.max(0, Number(delay) || 0),
-            默认导出EPUB: defaultEpub,
-          },
-        }),
+        body: JSON.stringify({ 偏好: prefPayload }),
       })
       notify(t.common.saved, 'ok')
+      onRefresh?.()
     } catch (err: any) {
       notify(err?.message || 'Save failed', 'err')
     } finally {
       setSaving(false)
+    }
+  }
+
+  async function handlePickDefaultDir() {
+    try {
+      const chosen = await pickLocalFolder(outputDir)
+      if (chosen) setOutputDir(chosen)
+    } catch (err: any) {
+      notify(err?.message || 'Pick failed', 'err')
     }
   }
 
@@ -182,6 +203,40 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             />
           </label>
         </div>
+
+        {isLocal && (
+          <div className="space-y-1.5 pt-3 border-t" style={{ borderColor: 'var(--border)' }}>
+            <span style={{ color: 'var(--muted)' }}>{t.settings.outputDir}</span>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="text"
+                value={outputDir}
+                onChange={(e) => setOutputDir(e.target.value)}
+                className="flex-1 min-w-0 px-3 py-2 rounded-xl border font-mono"
+                style={{ background: 'var(--bg)', borderColor: 'var(--border-strong)' }}
+              />
+              <button
+                type="button"
+                onClick={handlePickDefaultDir}
+                className="px-3 py-2 rounded-xl border inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                style={{ background: 'var(--surface)', borderColor: 'var(--border-strong)' }}
+              >
+                <FolderOpen className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+                {t.workbench.chooseDir}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  openLocalFolder({ path: outputDir }).catch((err: any) => notify(err?.message || 'Error', 'err'))
+                }
+                className="px-3 py-2 rounded-xl shrink-0 cursor-pointer"
+                style={{ background: 'var(--surface-2)' }}
+              >
+                {t.workbench.openFolder}
+              </button>
+            </div>
+          </div>
+        )}
 
         <label className="flex items-center gap-2 cursor-pointer">
           <input

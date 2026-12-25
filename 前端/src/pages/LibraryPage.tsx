@@ -1,21 +1,39 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { motion } from 'framer-motion'
 import {
+  ArrowUpDown,
   BookOpen,
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
   Download,
   ExternalLink,
   FileCheck2,
+  Folder,
+  FolderOpen,
+  Layers,
+  MoreVertical,
+  Pencil,
+  Plus,
   RefreshCw,
   Search,
   Sparkles,
-  ChevronLeft,
-  ChevronRight,
+  Tag,
+  Tags,
+  Trash2,
 } from 'lucide-react'
-import { apiFetch, BookItem, buildAuthedUrl } from '../api'
+import { apiFetch, BookItem, buildAuthedUrl, openLocalFolder } from '../api'
+import { ActionMenuItem, FloatingContextMenu } from '../components/ActionMenu'
 import { Modal } from '../components/Modal'
+
+type SortKey = 'time_desc' | 'time_asc' | 'title_asc' | 'size_desc' | 'size_asc'
+type GroupMode = 'none' | 'custom' | 'time' | 'kind' | 'folder' | 'domain'
 
 interface LibraryPageProps {
   t: any
+  overview: any
   notify: (msg: string, tone?: 'ok' | 'err') => void
 }
 
@@ -34,10 +52,72 @@ function coverStyle(title: string) {
   return COVER_GRADIENTS[h % COVER_GRADIENTS.length]
 }
 
-export const LibraryPage: React.FC<LibraryPageProps> = ({ t, notify }) => {
+function formatMtime(ts?: number): string {
+  if (!ts || ts <= 0) return ''
+  const d = new Date(ts * 1000)
+  if (Number.isNaN(d.getTime())) return ''
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+function timeBucketKey(ts?: number): 'today' | 'week' | 'month' | 'earlier' {
+  if (!ts || ts <= 0) return 'earlier'
+  const now = new Date()
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000
+  if (ts >= startOfToday) return 'today'
+  if (ts >= startOfToday - 6 * 86400) return 'week'
+  if (ts >= startOfToday - 29 * 86400) return 'month'
+  return 'earlier'
+}
+
+export const LibraryPage: React.FC<LibraryPageProps> = ({ t, overview, notify }) => {
+  const isLocal = overview?.本机 !== false
   const [books, setBooks] = useState<BookItem[]>([])
+  const [customGroups, setCustomGroups] = useState<string[]>([])
   const [loading, setLoading] = useState(true)
   const [query, setQuery] = useState('')
+
+  const [sortBy, setSortBy] = useState<SortKey>(() => {
+    try {
+      const saved = localStorage.getItem('shijuan-library-sort') as SortKey | null
+      if (saved && ['time_desc', 'time_asc', 'title_asc', 'size_desc', 'size_asc'].includes(saved)) {
+        return saved
+      }
+    } catch {
+      // ignore
+    }
+    return 'time_desc'
+  })
+
+  const [groupBy, setGroupBy] = useState<GroupMode>(() => {
+    try {
+      const saved = localStorage.getItem('shijuan-library-groupby') as GroupMode | null
+      if (saved && ['none', 'custom', 'time', 'kind', 'folder', 'domain'].includes(saved)) {
+        return saved
+      }
+    } catch {
+      // ignore
+    }
+    return 'none'
+  })
+
+  // Custom group quick filter ('__all__' | '__ungrouped__' | groupName)
+  const [activeGroupFilter, setActiveGroupFilter] = useState<string>('__all__')
+  const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({})
+
+  // Book right-click / action menu
+  const [ctxMenu, setCtxMenu] = useState<{ book: BookItem; x: number; y: number } | null>(null)
+
+  // Manage Custom Groups modal
+  const [manageOpen, setManageOpen] = useState(false)
+  const [newGroupName, setNewGroupName] = useState('')
+  const [renamingGroup, setRenamingGroup] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [groupBusy, setGroupBusy] = useState(false)
+
+  // Assign Group modal (for one book)
+  const [assignBook, setAssignBook] = useState<BookItem | null>(null)
+  const [quickNewGroup, setQuickNewGroup] = useState('')
 
   // QC Report modal
   const [qcBook, setQcBook] = useState<BookItem | null>(null)
@@ -58,11 +138,30 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ t, notify }) => {
   const [chapText, setChapText] = useState('')
   const [fontSize, setFontSize] = useState(16)
 
+  useEffect(() => {
+    try {
+      localStorage.setItem('shijuan-library-sort', sortBy)
+    } catch {
+      // ignore
+    }
+  }, [sortBy])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('shijuan-library-groupby', groupBy)
+    } catch {
+      // ignore
+    }
+  }, [groupBy])
+
   async function loadBooks() {
     setLoading(true)
     try {
       const res = await apiFetch('/api/v1/books')
       setBooks(res.书籍 || res.books || [])
+      if (Array.isArray(res.分组列表)) {
+        setCustomGroups(res.分组列表)
+      }
     } catch (err: any) {
       notify(err?.message || 'Load failed', 'err')
     } finally {
@@ -74,11 +173,263 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ t, notify }) => {
     loadBooks()
   }, [])
 
-  const filtered = useMemo(() => {
+  // Reset active filter if the selected custom group was deleted
+  useEffect(() => {
+    if (
+      activeGroupFilter !== '__all__' &&
+      activeGroupFilter !== '__ungrouped__' &&
+      !customGroups.includes(activeGroupFilter)
+    ) {
+      setActiveGroupFilter('__all__')
+    }
+  }, [customGroups, activeGroupFilter])
+
+  const groupCounts = useMemo(() => {
+    const map: Record<string, number> = {}
+    let ungrouped = 0
+    for (const b of books) {
+      const g = (b.分组 || '').trim()
+      if (!g) ungrouped += 1
+      else map[g] = (map[g] || 0) + 1
+    }
+    return { map, ungrouped }
+  }, [books])
+
+  const filteredAndSorted = useMemo(() => {
     const q = query.trim().toLowerCase()
-    if (!q) return books
-    return books.filter((b) => (b.标题 || '').toLowerCase().includes(q))
-  }, [books, query])
+    const list = books.filter((b) => {
+      if (activeGroupFilter === '__ungrouped__' && (b.分组 || '').trim()) return false
+      if (
+        activeGroupFilter !== '__all__' &&
+        activeGroupFilter !== '__ungrouped__' &&
+        (b.分组 || '').trim() !== activeGroupFilter
+      ) {
+        return false
+      }
+      if (!q) return true
+      return (
+        (b.标题 || '').toLowerCase().includes(q) ||
+        (b.分组 || '').toLowerCase().includes(q) ||
+        (b.来源域 || '').toLowerCase().includes(q) ||
+        (b.目录名 || '').toLowerCase().includes(q)
+      )
+    })
+
+    const sorted = [...list]
+    sorted.sort((a, b) => {
+      if (sortBy === 'time_desc') return (b.修改时间 || 0) - (a.修改时间 || 0)
+      if (sortBy === 'time_asc') return (a.修改时间 || 0) - (b.修改时间 || 0)
+      if (sortBy === 'size_desc') return (b.大小 || 0) - (a.大小 || 0)
+      if (sortBy === 'size_asc') return (a.大小 || 0) - (b.大小 || 0)
+      return (a.标题 || '').localeCompare(b.标题 || '', 'zh-CN', { numeric: true, sensitivity: 'base' })
+    })
+    return sorted
+  }, [books, query, activeGroupFilter, sortBy])
+
+  const groupedSections = useMemo(() => {
+    if (groupBy === 'none') {
+      return [{ key: '__all__', label: '', items: filteredAndSorted }]
+    }
+    const buckets = new Map<string, { key: string; label: string; order: number; items: BookItem[] }>()
+
+    const addTo = (key: string, label: string, order: number, item: BookItem) => {
+      let bucket = buckets.get(key)
+      if (!bucket) {
+        bucket = { key, label, order, items: [] }
+        buckets.set(key, bucket)
+      }
+      bucket.items.push(item)
+    }
+
+    if (groupBy === 'custom') {
+      customGroups.forEach((g, idx) => {
+        buckets.set(g, { key: g, label: g, order: idx, items: [] })
+      })
+      for (const b of filteredAndSorted) {
+        const g = (b.分组 || '').trim()
+        if (g) addTo(g, g, customGroups.indexOf(g) >= 0 ? customGroups.indexOf(g) : 500, b)
+        else addTo('__ungrouped__', t.library.ungrouped, 9999, b)
+      }
+      // Hide empty custom buckets only when a search/filter is active
+      const hasFilter = Boolean(query.trim()) || activeGroupFilter !== '__all__'
+      return Array.from(buckets.values())
+        .filter((s) => (hasFilter ? s.items.length > 0 : s.items.length > 0 || s.key !== '__ungrouped__'))
+        .sort((a, b) => a.order - b.order)
+    }
+
+    if (groupBy === 'time') {
+      const labelMap: Record<string, [string, number]> = {
+        today: [t.library.timeToday, 0],
+        week: [t.library.timeWeek, 1],
+        month: [t.library.timeMonth, 2],
+        earlier: [t.library.timeEarlier, 3],
+      }
+      for (const b of filteredAndSorted) {
+        const bk = timeBucketKey(b.修改时间)
+        const [lbl, ord] = labelMap[bk]
+        addTo(bk, lbl, ord, b)
+      }
+      return Array.from(buckets.values()).sort((a, b) => a.order - b.order)
+    }
+
+    if (groupBy === 'kind') {
+      for (const b of filteredAndSorted) {
+        const isManga = b.品类 === '漫画'
+        addTo(isManga ? 'manga' : 'novel', isManga ? t.library.typeManga : t.library.typeNovel, isManga ? 1 : 0, b)
+      }
+      return Array.from(buckets.values()).sort((a, b) => a.order - b.order)
+    }
+
+    if (groupBy === 'folder') {
+      for (const b of filteredAndSorted) {
+        const folder = (b.目录名 || '').trim() || t.library.ungrouped
+        addTo(folder, folder, 0, b)
+      }
+      return Array.from(buckets.values()).sort((a, b) => b.items.length - a.items.length || a.label.localeCompare(b.label, 'zh-CN'))
+    }
+
+    // groupBy === 'domain'
+    for (const b of filteredAndSorted) {
+      const dom = (b.来源域 || '').trim()
+      addTo(dom || '__unknown__', dom || t.library.unknownSite, dom ? 0 : 9999, b)
+    }
+    return Array.from(buckets.values()).sort(
+      (a, b) => a.order - b.order || b.items.length - a.items.length || a.label.localeCompare(b.label),
+    )
+  }, [filteredAndSorted, groupBy, customGroups, query, activeGroupFilter, t])
+
+  async function handleCreateGroup(nameRaw: string) {
+    const name = nameRaw.trim()
+    if (!name) return
+    setGroupBusy(true)
+    try {
+      const res = await apiFetch('/api/v1/admin/library/groups', {
+        method: 'POST',
+        body: JSON.stringify({ name }),
+      })
+      if (Array.isArray(res.分组列表)) setCustomGroups(res.分组列表)
+      setNewGroupName('')
+      notify(t.library.groupUpdated, 'ok')
+    } catch (err: any) {
+      notify(err?.message || 'Create group failed', 'err')
+    } finally {
+      setGroupBusy(false)
+    }
+  }
+
+  async function handleRenameGroup(oldName: string, newNameRaw: string) {
+    const newName = newNameRaw.trim()
+    if (!newName || newName === oldName) {
+      setRenamingGroup(null)
+      return
+    }
+    setGroupBusy(true)
+    try {
+      const res = await apiFetch('/api/v1/admin/library/groups/rename', {
+        method: 'PUT',
+        body: JSON.stringify({ old_name: oldName, new_name: newName }),
+      })
+      if (Array.isArray(res.分组列表)) setCustomGroups(res.分组列表)
+      setBooks((prev) => prev.map((b) => (b.分组 === oldName ? { ...b, 分组: newName } : b)))
+      if (activeGroupFilter === oldName) setActiveGroupFilter(newName)
+      setRenamingGroup(null)
+      notify(t.library.groupUpdated, 'ok')
+    } catch (err: any) {
+      notify(err?.message || 'Rename failed', 'err')
+    } finally {
+      setGroupBusy(false)
+    }
+  }
+
+  async function handleDeleteGroup(name: string) {
+    setGroupBusy(true)
+    try {
+      const res = await apiFetch(`/api/v1/admin/library/groups/${encodeURIComponent(name)}`, {
+        method: 'DELETE',
+      })
+      if (Array.isArray(res.分组列表)) setCustomGroups(res.分组列表)
+      setBooks((prev) => prev.map((b) => (b.分组 === name ? { ...b, 分组: '' } : b)))
+      notify(t.library.groupUpdated, 'ok')
+    } catch (err: any) {
+      notify(err?.message || 'Delete failed', 'err')
+    } finally {
+      setGroupBusy(false)
+    }
+  }
+
+  async function handleAssignBookGroup(book: BookItem, groupName: string) {
+    setGroupBusy(true)
+    try {
+      const res = await apiFetch(`/api/v1/admin/library/books/${encodeURIComponent(book.id)}/group`, {
+        method: 'PUT',
+        body: JSON.stringify({ group: groupName.trim() }),
+      })
+      if (Array.isArray(res.分组列表)) setCustomGroups(res.分组列表)
+      setBooks((prev) => prev.map((b) => (b.id === book.id ? { ...b, 分组: groupName.trim() } : b)))
+      setAssignBook(null)
+      setQuickNewGroup('')
+      notify(t.library.groupUpdated, 'ok')
+    } catch (err: any) {
+      notify(err?.message || 'Assign group failed', 'err')
+    } finally {
+      setGroupBusy(false)
+    }
+  }
+
+  async function handleOpenBookFolder(book: BookItem) {
+    try {
+      await openLocalFolder({ bookId: book.id })
+      notify(t.workbench.folderOpened, 'ok')
+    } catch (err: any) {
+      notify(err?.message || 'Open folder failed', 'err')
+    }
+  }
+
+  function buildBookMenuItems(book: BookItem): ActionMenuItem[] {
+    const isManga = book.品类 === '漫画'
+    const items: ActionMenuItem[] = []
+    if (isLocal) {
+      items.push({
+        id: 'open-folder',
+        label: t.library.openFolder,
+        icon: <FolderOpen className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />,
+        onSelect: () => handleOpenBookFolder(book),
+      })
+    }
+    items.push({
+      id: 'assign-group',
+      label: t.library.assignGroup,
+      icon: <Tag className="w-3.5 h-3.5" style={{ color: 'var(--info)' }} />,
+      onSelect: () => {
+        setAssignBook(book)
+        setQuickNewGroup('')
+      },
+    })
+    if (!isManga) {
+      items.push(
+        {
+          id: 'read',
+          label: t.library.read,
+          icon: <BookOpen className="w-3.5 h-3.5" />,
+          dividerBefore: true,
+          onSelect: () => openReader(book),
+        },
+        {
+          id: 'qc',
+          label: t.library.qcReport,
+          icon: <FileCheck2 className="w-3.5 h-3.5" style={{ color: 'var(--info)' }} />,
+          onSelect: () => openQc(book),
+        },
+        {
+          id: 'rewash',
+          label: t.library.rewash,
+          icon: <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />,
+          onSelect: () => setRewashBook(book),
+        },
+      )
+    }
+    return items
+  }
 
   async function openQc(book: BookItem) {
     setQcBook(book)
@@ -154,6 +505,152 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ t, notify }) => {
     return 'var(--danger)'
   }
 
+  function renderBookCard(book: BookItem) {
+    const isManga = book.品类 === '漫画'
+    const kb = book.大小 ? `${(book.大小 / 1024).toFixed(1)} KB` : ''
+    const mtimeText = formatMtime(book.修改时间)
+    return (
+      <motion.div
+        key={book.id}
+        whileHover={{ y: -3 }}
+        transition={{ type: 'spring', stiffness: 380, damping: 26 }}
+        onContextMenu={(e) => {
+          e.preventDefault()
+          setCtxMenu({ book, x: e.clientX, y: e.clientY })
+        }}
+        className="card-surface rounded-2xl overflow-hidden flex flex-col"
+      >
+        <div className="p-4 flex gap-3.5 items-start flex-1">
+          <div
+            className="w-14 h-20 rounded-xl shrink-0 p-2 flex flex-col justify-between text-white shadow-md"
+            style={{ background: coverStyle(book.标题 || book.id) }}
+          >
+            <span className="text-[10px] opacity-80 font-mono">
+              {isManga ? t.library.typeManga : t.library.typeNovel}
+            </span>
+            <span className="text-xs font-bold line-clamp-2 leading-tight">{book.标题}</span>
+          </div>
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <div className="flex items-start justify-between gap-1.5">
+              <h3 className="text-sm font-semibold line-clamp-2 leading-snug">{book.标题}</h3>
+              <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={ctxMenu?.book.id === book.id}
+                aria-label={`${t.workbench.moreActions}: ${book.标题}`}
+                onClick={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect()
+                  setCtxMenu({ book, x: rect.right - 180, y: rect.bottom + 6 })
+                }}
+                className="w-6 h-6 rounded-lg inline-flex items-center justify-center shrink-0 cursor-pointer hover:bg-[var(--surface-2)]"
+                style={{ color: 'var(--muted)' }}
+              >
+                <MoreVertical className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] font-mono" style={{ color: 'var(--muted)' }}>
+              <span>{kb || `${book.话数 || book.章节数 || 0} ch.`}</span>
+              {mtimeText && (
+                <span className="inline-flex items-center gap-1">
+                  <Clock className="w-3 h-3 opacity-70" />
+                  {mtimeText}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setAssignBook(book)
+                  setQuickNewGroup('')
+                }}
+                className="px-2 py-0.5 rounded-md text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors"
+                style={{
+                  background: book.分组 ? 'var(--accent-soft)' : 'var(--surface-2)',
+                  color: book.分组 ? 'var(--accent)' : 'var(--muted)',
+                }}
+                title={t.library.assignGroup}
+              >
+                <Tag className="w-2.5 h-2.5" />
+                <span className="truncate max-w-[110px]">{book.分组 || t.library.ungrouped}</span>
+              </button>
+              {book.目录名 && (
+                <span
+                  className="px-2 py-0.5 rounded-md text-[11px] inline-flex items-center gap-1 max-w-[110px]"
+                  style={{ background: 'var(--surface-2)', color: 'var(--muted)' }}
+                  title={book.目录名}
+                >
+                  <Folder className="w-2.5 h-2.5 shrink-0 opacity-75" />
+                  <span className="truncate">{book.目录名}</span>
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div
+          className="px-3 py-2.5 border-t flex flex-wrap items-center gap-1.5 text-xs"
+          style={{ borderColor: 'var(--border)', background: 'var(--surface-2)' }}
+        >
+          {!isManga && (
+            <>
+              <button
+                type="button"
+                onClick={() => openReader(book)}
+                className="px-2.5 py-1 rounded-lg inline-flex items-center gap-1 cursor-pointer font-medium"
+                style={{ background: 'var(--surface)', color: 'var(--fg)' }}
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                {t.library.read}
+              </button>
+              <button
+                type="button"
+                onClick={() => openQc(book)}
+                className="px-2.5 py-1 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                style={{ background: 'var(--surface)', color: 'var(--info)' }}
+              >
+                <FileCheck2 className="w-3.5 h-3.5" />
+                {t.library.qcReport}
+              </button>
+              <button
+                type="button"
+                onClick={() => setRewashBook(book)}
+                className="px-2.5 py-1 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                style={{ background: 'var(--surface)', color: 'var(--accent)' }}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                {t.library.rewash}
+              </button>
+            </>
+          )}
+          <div className="ml-auto flex items-center gap-1.5">
+            {isLocal && (
+              <button
+                type="button"
+                onClick={() => handleOpenBookFolder(book)}
+                className="p-1.5 rounded-lg inline-flex items-center cursor-pointer"
+                style={{ background: 'var(--surface)', color: 'var(--muted)' }}
+                title={t.library.openFolder}
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {!isManga && (
+              <a
+                href={buildAuthedUrl(`/api/v1/books/${encodeURIComponent(book.id)}/epub`)}
+                className="px-2.5 py-1 rounded-lg inline-flex items-center gap-1"
+                style={{ background: 'var(--surface)', color: 'var(--muted)' }}
+              >
+                <Download className="w-3.5 h-3.5" />
+                {t.library.exportEpub}
+              </a>
+            )}
+          </div>
+        </div>
+      </motion.div>
+    )
+  }
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
@@ -186,93 +683,356 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ t, notify }) => {
         </div>
       </div>
 
+      {/* Sort & Group Control Strip */}
+      <div className="glass-panel rounded-2xl p-3 sm:p-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <label className="inline-flex items-center gap-1.5">
+              <ArrowUpDown className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+              <span style={{ color: 'var(--muted)' }}>{t.library.sortLabel}</span>
+              <select
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as SortKey)}
+                className="px-2.5 py-1.5 rounded-lg border outline-none cursor-pointer"
+                style={{ background: 'var(--surface)', borderColor: 'var(--border-strong)', color: 'var(--fg)' }}
+              >
+                <option value="time_desc">{t.library.sortTimeDesc}</option>
+                <option value="time_asc">{t.library.sortTimeAsc}</option>
+                <option value="title_asc">{t.library.sortTitleAsc}</option>
+                <option value="size_desc">{t.library.sortSizeDesc}</option>
+                <option value="size_asc">{t.library.sortSizeAsc}</option>
+              </select>
+            </label>
+
+            <label className="inline-flex items-center gap-1.5">
+              <Layers className="w-3.5 h-3.5" style={{ color: 'var(--info)' }} />
+              <span style={{ color: 'var(--muted)' }}>{t.library.groupByLabel}</span>
+              <select
+                value={groupBy}
+                onChange={(e) => setGroupBy(e.target.value as GroupMode)}
+                className="px-2.5 py-1.5 rounded-lg border outline-none cursor-pointer"
+                style={{ background: 'var(--surface)', borderColor: 'var(--border-strong)', color: 'var(--fg)' }}
+              >
+                <option value="none">{t.library.groupNone}</option>
+                <option value="custom">{t.library.groupCustom}</option>
+                <option value="time">{t.library.groupTime}</option>
+                <option value="kind">{t.library.groupKind}</option>
+                <option value="folder">{t.library.groupFolder}</option>
+                <option value="domain">{t.library.groupDomain}</option>
+              </select>
+            </label>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setManageOpen(true)}
+            className="px-3 py-1.5 rounded-lg border inline-flex items-center gap-1.5 cursor-pointer"
+            style={{ background: 'var(--surface)', borderColor: 'var(--border-strong)', color: 'var(--fg)' }}
+          >
+            <Tags className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+            {t.library.manageGroups}
+            {customGroups.length > 0 && (
+              <span
+                className="px-1.5 py-0.2 rounded-full text-[10px] font-mono"
+                style={{ background: 'var(--surface-2)', color: 'var(--muted)' }}
+              >
+                {customGroups.length}
+              </span>
+            )}
+          </button>
+        </div>
+
+        {/* Custom Group Quick Filter Pills */}
+        {(customGroups.length > 0 || groupBy === 'custom') && (
+          <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t text-xs" style={{ borderColor: 'var(--border)' }}>
+            {(
+              [
+                ['__all__', `${t.library.allGroups} (${books.length})`],
+                ...customGroups.map((g) => [g, `${g} (${groupCounts.map[g] || 0})`] as [string, string]),
+                ['__ungrouped__', `${t.library.ungrouped} (${groupCounts.ungrouped})`],
+              ] as [string, string][]
+            ).map(([key, label]) => {
+              const active = activeGroupFilter === key
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setActiveGroupFilter(key)}
+                  className="px-2.5 py-1 rounded-full border transition-colors cursor-pointer"
+                  style={{
+                    background: active ? 'var(--accent-soft)' : 'var(--surface)',
+                    borderColor: active ? 'var(--accent)' : 'var(--border)',
+                    color: active ? 'var(--accent)' : 'var(--muted)',
+                  }}
+                >
+                  {label}
+                </button>
+              )
+            })}
+          </div>
+        )}
+      </div>
+
       {loading ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {[1, 2, 3].map((i) => (
             <div key={i} className="card-surface rounded-2xl h-40 animate-pulse opacity-60" />
           ))}
         </div>
-      ) : filtered.length === 0 ? (
+      ) : filteredAndSorted.length === 0 ? (
         <div className="card-surface rounded-2xl p-10 text-center text-sm" style={{ color: 'var(--muted)' }}>
           {t.common.empty}
         </div>
-      ) : (
+      ) : groupBy === 'none' ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          {filtered.map((book) => {
-            const isManga = book.品类 === '漫画'
-            const kb = book.大小 ? `${(book.大小 / 1024).toFixed(1)} KB` : ''
+          {filteredAndSorted.map((book) => renderBookCard(book))}
+        </div>
+      ) : (
+        <div className="space-y-5">
+          {groupedSections.map((sec) => {
+            const collapsed = Boolean(collapsedSections[sec.key])
             return (
-              <motion.div
-                key={book.id}
-                whileHover={{ y: -3 }}
-                transition={{ type: 'spring', stiffness: 380, damping: 26 }}
-                className="card-surface rounded-2xl overflow-hidden flex flex-col"
-              >
-                <div className="p-4 flex gap-3.5 items-start flex-1">
-                  <div
-                    className="w-14 h-20 rounded-xl shrink-0 p-2 flex flex-col justify-between text-white shadow-md"
-                    style={{ background: coverStyle(book.标题 || book.id) }}
+              <section key={sec.key} className="space-y-3">
+                <button
+                  type="button"
+                  onClick={() => setCollapsedSections((prev) => ({ ...prev, [sec.key]: !prev[sec.key] }))}
+                  className="w-full flex items-center justify-between px-3 py-2 rounded-xl border text-xs font-semibold cursor-pointer"
+                  style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    {collapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                    <span>{sec.label}</span>
+                  </span>
+                  <span
+                    className="px-2 py-0.5 rounded-full font-mono text-[11px]"
+                    style={{ background: 'var(--surface-2)', color: 'var(--muted)' }}
                   >
-                    <span className="text-[10px] opacity-80 font-mono">
-                      {isManga ? t.library.typeManga : t.library.typeNovel}
-                    </span>
-                    <span className="text-xs font-bold line-clamp-2 leading-tight">{book.标题}</span>
-                  </div>
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <h3 className="text-sm font-semibold line-clamp-2">{book.标题}</h3>
-                    <div className="text-xs font-mono" style={{ color: 'var(--muted)' }}>
-                      {kb || `${book.章节数 || 0} ch.`}
+                    {sec.items.length} {t.library.booksCountUnit}
+                  </span>
+                </button>
+                {!collapsed &&
+                  (sec.items.length === 0 ? (
+                    <div className="text-xs px-4 py-3 rounded-xl" style={{ color: 'var(--muted)', background: 'var(--surface-2)' }}>
+                      {t.common.empty}
                     </div>
-                  </div>
-                </div>
-
-                {!isManga && (
-                  <div
-                    className="px-3 py-2.5 border-t flex flex-wrap items-center gap-1.5 text-xs"
-                    style={{ borderColor: 'var(--border)', background: 'var(--surface-2)' }}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => openReader(book)}
-                      className="px-2.5 py-1 rounded-lg inline-flex items-center gap-1 cursor-pointer font-medium"
-                      style={{ background: 'var(--surface)', color: 'var(--fg)' }}
-                    >
-                      <BookOpen className="w-3.5 h-3.5" />
-                      {t.library.read}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openQc(book)}
-                      className="px-2.5 py-1 rounded-lg inline-flex items-center gap-1 cursor-pointer"
-                      style={{ background: 'var(--surface)', color: 'var(--info)' }}
-                    >
-                      <FileCheck2 className="w-3.5 h-3.5" />
-                      {t.library.qcReport}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setRewashBook(book)}
-                      className="px-2.5 py-1 rounded-lg inline-flex items-center gap-1 cursor-pointer"
-                      style={{ background: 'var(--surface)', color: 'var(--accent)' }}
-                    >
-                      <Sparkles className="w-3.5 h-3.5" />
-                      {t.library.rewash}
-                    </button>
-                    <a
-                      href={buildAuthedUrl(`/api/v1/books/${encodeURIComponent(book.id)}/epub`)}
-                      className="px-2.5 py-1 rounded-lg inline-flex items-center gap-1 ml-auto"
-                      style={{ background: 'var(--surface)', color: 'var(--muted)' }}
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      {t.library.exportEpub}
-                    </a>
-                  </div>
-                )}
-              </motion.div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                      {sec.items.map((book) => renderBookCard(book))}
+                    </div>
+                  ))}
+              </section>
             )
           })}
         </div>
       )}
+
+      {/* Book Right-Click / Action Popover Menu */}
+      <FloatingContextMenu
+        open={Boolean(ctxMenu)}
+        x={ctxMenu?.x ?? 0}
+        y={ctxMenu?.y ?? 0}
+        ariaLabel={ctxMenu ? `${t.workbench.moreActions}: ${ctxMenu.book.标题}` : t.workbench.moreActions}
+        items={ctxMenu ? buildBookMenuItems(ctxMenu.book) : []}
+        onClose={() => setCtxMenu(null)}
+      />
+
+      {/* Manage Custom Groups Modal */}
+      <Modal
+        open={manageOpen}
+        onClose={() => {
+          setManageOpen(false)
+          setRenamingGroup(null)
+        }}
+        title={t.library.manageGroups}
+      >
+        <div className="space-y-4 text-xs">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              handleCreateGroup(newGroupName)
+            }}
+            className="flex gap-2"
+          >
+            <input
+              type="text"
+              value={newGroupName}
+              onChange={(e) => setNewGroupName(e.target.value)}
+              placeholder={t.library.newGroupPlaceholder}
+              maxLength={40}
+              className="flex-1 min-w-0 px-3 py-2 rounded-xl border outline-none"
+              style={{ background: 'var(--surface)', borderColor: 'var(--border-strong)' }}
+            />
+            <button
+              type="submit"
+              disabled={groupBusy || !newGroupName.trim()}
+              className="px-3.5 py-2 rounded-xl font-medium inline-flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50"
+              style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+            >
+              <Plus className="w-3.5 h-3.5" />
+              {t.library.addGroup}
+            </button>
+          </form>
+
+          <p style={{ color: 'var(--muted)' }}>{t.library.deleteGroupTip}</p>
+
+          {customGroups.length === 0 ? (
+            <div className="p-6 rounded-xl text-center" style={{ background: 'var(--surface-2)', color: 'var(--muted)' }}>
+              {t.library.noGroupsYet}
+            </div>
+          ) : (
+            <div className="space-y-2 max-h-[45vh] overflow-y-auto">
+              {customGroups.map((g) => (
+                <div
+                  key={g}
+                  className="flex items-center justify-between gap-2 p-2.5 rounded-xl"
+                  style={{ background: 'var(--surface-2)' }}
+                >
+                  {renamingGroup === g ? (
+                    <form
+                      className="flex items-center gap-1.5 flex-1 min-w-0"
+                      onSubmit={(e) => {
+                        e.preventDefault()
+                        handleRenameGroup(g, renameDraft)
+                      }}
+                    >
+                      <input
+                        autoFocus
+                        value={renameDraft}
+                        onChange={(e) => setRenameDraft(e.target.value)}
+                        maxLength={40}
+                        className="flex-1 min-w-0 px-2.5 py-1 rounded-lg border outline-none"
+                        style={{ background: 'var(--surface)', borderColor: 'var(--accent)' }}
+                      />
+                      <button
+                        type="submit"
+                        disabled={groupBusy}
+                        className="p-1.5 rounded-lg cursor-pointer"
+                        style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                      </button>
+                    </form>
+                  ) : (
+                    <>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Tag className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
+                        <span className="font-medium truncate">{g}</span>
+                        <span className="font-mono text-[11px]" style={{ color: 'var(--muted)' }}>
+                          ({groupCounts.map[g] || 0})
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRenamingGroup(g)
+                            setRenameDraft(g)
+                          }}
+                          className="p-1.5 rounded-lg cursor-pointer"
+                          style={{ background: 'var(--surface)', color: 'var(--fg)' }}
+                          title={t.library.renameGroup}
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={groupBusy}
+                          onClick={() => handleDeleteGroup(g)}
+                          className="p-1.5 rounded-lg cursor-pointer"
+                          style={{ background: 'var(--surface)', color: 'var(--danger)' }}
+                          title={t.library.deleteGroup}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </Modal>
+
+      {/* Quick Assign Group Modal */}
+      <Modal
+        open={Boolean(assignBook)}
+        onClose={() => setAssignBook(null)}
+        title={`${t.library.assignGroup} · ${assignBook?.标题 || ''}`}
+      >
+        {assignBook && (
+          <div className="space-y-3 text-xs">
+            <div className="space-y-1.5 max-h-[36vh] overflow-y-auto">
+              <button
+                type="button"
+                disabled={groupBusy}
+                onClick={() => handleAssignBookGroup(assignBook, '')}
+                className="w-full px-3 py-2 rounded-xl border text-left flex items-center justify-between cursor-pointer"
+                style={{
+                  background: !assignBook.分组 ? 'var(--accent-soft)' : 'var(--surface)',
+                  borderColor: !assignBook.分组 ? 'var(--accent)' : 'var(--border)',
+                  color: !assignBook.分组 ? 'var(--accent)' : 'var(--muted)',
+                }}
+              >
+                <span>{t.library.clearGroup}</span>
+                {!assignBook.分组 && <Check className="w-3.5 h-3.5" />}
+              </button>
+              {customGroups.map((g) => {
+                const active = assignBook.分组 === g
+                return (
+                  <button
+                    key={g}
+                    type="button"
+                    disabled={groupBusy}
+                    onClick={() => handleAssignBookGroup(assignBook, g)}
+                    className="w-full px-3 py-2 rounded-xl border text-left flex items-center justify-between cursor-pointer"
+                    style={{
+                      background: active ? 'var(--accent-soft)' : 'var(--surface)',
+                      borderColor: active ? 'var(--accent)' : 'var(--border)',
+                      color: active ? 'var(--accent)' : 'var(--fg)',
+                    }}
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <Tag className="w-3.5 h-3.5" />
+                      {g}
+                    </span>
+                    {active && <Check className="w-3.5 h-3.5" />}
+                  </button>
+                )
+              })}
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                if (quickNewGroup.trim()) {
+                  handleAssignBookGroup(assignBook, quickNewGroup)
+                }
+              }}
+              className="flex gap-2 pt-2 border-t"
+              style={{ borderColor: 'var(--border)' }}
+            >
+              <input
+                type="text"
+                value={quickNewGroup}
+                onChange={(e) => setQuickNewGroup(e.target.value)}
+                placeholder={t.library.newGroupPlaceholder}
+                maxLength={40}
+                className="flex-1 min-w-0 px-3 py-2 rounded-xl border outline-none"
+                style={{ background: 'var(--surface)', borderColor: 'var(--border-strong)' }}
+              />
+              <button
+                type="submit"
+                disabled={groupBusy || !quickNewGroup.trim()}
+                className="px-3.5 py-2 rounded-xl font-medium inline-flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50"
+                style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {t.library.addGroup}
+              </button>
+            </form>
+          </div>
+        )}
+      </Modal>
 
       {/* Interactive v2 Quality Audit Modal */}
       <Modal

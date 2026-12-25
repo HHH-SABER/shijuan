@@ -1,21 +1,27 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
+  AlertTriangle,
   BookOpen,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Copy,
+  Folder,
+  FolderOpen,
   Image as ImageIcon,
   Layers,
+  MoreVertical,
   Play,
   RotateCcw,
   SlidersHorizontal,
   Square,
+  Star,
   Terminal,
   Trash2,
-  AlertTriangle,
 } from 'lucide-react'
-import { apiFetch, buildAuthedUrl, TaskSnapshot } from '../api'
+import { apiFetch, buildAuthedUrl, openLocalFolder, pickLocalFolder, TaskSnapshot } from '../api'
+import { ActionMenuItem, FloatingContextMenu } from '../components/ActionMenu'
 import { Modal } from '../components/Modal'
 
 interface WorkbenchPageProps {
@@ -28,11 +34,22 @@ interface WorkbenchPageProps {
     异常或中断: number
     书库数量: number
   }
+  overview: any
   onRefresh: () => void
   notify: (msg: string, tone?: 'ok' | 'err') => void
 }
 
-export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ t, tasks, stats, onRefresh, notify }) => {
+export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
+  t,
+  tasks,
+  stats,
+  overview,
+  onRefresh,
+  notify,
+}) => {
+  const isLocal = overview?.本机 !== false
+  const defaultSavedDir = String(overview?.偏好?.默认输出目录 || overview?.路径?.输出目录 || '')
+
   const [url, setUrl] = useState('')
   const [kind, setKind] = useState<'小说' | '漫画'>('小说')
   const [mode, setMode] = useState<'full' | 'segmented' | 'range' | 'test'>('full')
@@ -43,7 +60,21 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ t, tasks, stats, o
   const [delay, setDelay] = useState(0.5)
   const [rangeStart, setRangeStart] = useState(1)
   const [rangeEnd, setRangeEnd] = useState(50)
+  const [outputDir, setOutputDir] = useState(defaultSavedDir)
+  const [dirDirty, setDirDirty] = useState(false)
+  const [pickingDir, setPickingDir] = useState(false)
+  const [savingDefaultDir, setSavingDefaultDir] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+
+  // Sync default output directory from overview before user customizes it
+  useEffect(() => {
+    if (!dirDirty && defaultSavedDir) {
+      setOutputDir(defaultSavedDir)
+    }
+  }, [defaultSavedDir, dirDirty])
+
+  // Task card right-click / action context menu state
+  const [ctxMenu, setCtxMenu] = useState<{ task: TaskSnapshot; x: number; y: number } | null>(null)
 
   // Live logs drawer state
   const [logTask, setLogTask] = useState<TaskSnapshot | null>(null)
@@ -101,6 +132,9 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ t, tasks, stats, o
         payload.threads = Number(threads) || 4
         payload.delay = Math.max(0, Number(delay) || 0)
       }
+      if (isLocal && outputDir.trim()) {
+        payload.output_dir = outputDir.trim()
+      }
       await apiFetch('/api/v1/tasks', { method: 'POST', body: JSON.stringify(payload) })
       setUrl('')
       notify(`${t.workbench.startBtn} OK`, 'ok')
@@ -110,6 +144,114 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ t, tasks, stats, o
     } finally {
       setSubmitting(false)
     }
+  }
+
+  async function handlePickOutputDir() {
+    if (pickingDir) return
+    setPickingDir(true)
+    try {
+      const chosen = await pickLocalFolder(outputDir || defaultSavedDir)
+      if (chosen) {
+        setOutputDir(chosen)
+        setDirDirty(true)
+      }
+    } catch (err: any) {
+      notify(err?.message || 'Pick folder failed', 'err')
+    } finally {
+      setPickingDir(false)
+    }
+  }
+
+  async function handleSaveDefaultDir() {
+    const val = outputDir.trim()
+    if (!val) return
+    setSavingDefaultDir(true)
+    try {
+      await apiFetch('/api/v1/admin/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ 偏好: { 默认输出目录: val } }),
+      })
+      setDirDirty(false)
+      notify(t.workbench.defaultDirSaved, 'ok')
+      onRefresh()
+    } catch (err: any) {
+      notify(err?.message || 'Save failed', 'err')
+    } finally {
+      setSavingDefaultDir(false)
+    }
+  }
+
+  async function handleOpenFolder(opts: { taskId?: string; path?: string }) {
+    try {
+      await openLocalFolder(opts)
+      notify(t.workbench.folderOpened, 'ok')
+    } catch (err: any) {
+      notify(err?.message || 'Open folder failed', 'err')
+    }
+  }
+
+  async function handleCopyUrl(targetUrl: string) {
+    try {
+      await navigator.clipboard.writeText(targetUrl)
+      notify(t.common.copied, 'ok')
+    } catch {
+      notify(targetUrl, 'ok')
+    }
+  }
+
+  function buildTaskMenuItems(task: TaskSnapshot): ActionMenuItem[] {
+    const running = task.状态 === 'running' || task.状态 === 'pending'
+    const items: ActionMenuItem[] = []
+    if (isLocal) {
+      items.push({
+        id: 'open-folder',
+        label: t.workbench.openTargetFolder,
+        icon: <FolderOpen className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />,
+        onSelect: () => handleOpenFolder({ taskId: task.id, path: task.输出文件 || task.输出目录 || defaultSavedDir }),
+      })
+    }
+    items.push(
+      {
+        id: 'logs',
+        label: t.workbench.viewLogs,
+        icon: <Terminal className="w-3.5 h-3.5" />,
+        onSelect: () => setLogTask(task),
+      },
+      {
+        id: 'copy-url',
+        label: t.workbench.copyUrl,
+        icon: <Copy className="w-3.5 h-3.5" />,
+        onSelect: () => handleCopyUrl(task.url),
+      },
+    )
+    if (running) {
+      items.push({
+        id: 'stop',
+        label: t.common.stop,
+        icon: <Square className="w-3.5 h-3.5 fill-current" />,
+        danger: true,
+        dividerBefore: true,
+        onSelect: () => handleStop(task.id),
+      })
+    } else {
+      items.push(
+        {
+          id: 'retry',
+          label: t.common.retry,
+          icon: <RotateCcw className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />,
+          dividerBefore: true,
+          onSelect: () => handleRetry(task.id),
+        },
+        {
+          id: 'delete',
+          label: t.common.delete,
+          icon: <Trash2 className="w-3.5 h-3.5" />,
+          danger: true,
+          onSelect: () => handleDelete(task.id),
+        },
+      )
+    }
+    return items
   }
 
   async function handleStop(id: string) {
@@ -304,6 +446,71 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ t, tasks, stats, o
           </button>
         </div>
 
+        {/* Output Directory Bar (Local Desktop) */}
+        {isLocal && (
+          <div
+            className="pt-3 border-t flex flex-col sm:flex-row sm:items-center gap-2 text-xs"
+            style={{ borderColor: 'var(--border)' }}
+          >
+            <div className="inline-flex items-center gap-1.5 shrink-0 font-medium" style={{ color: 'var(--muted)' }}>
+              <Folder className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+              <span>{t.workbench.outputDir}</span>
+            </div>
+            <input
+              type="text"
+              value={outputDir}
+              onChange={(e) => {
+                setOutputDir(e.target.value)
+                setDirDirty(true)
+              }}
+              placeholder={t.workbench.outputDirPlaceholder}
+              className="flex-1 min-w-0 px-3 py-1.5 rounded-lg border font-mono text-xs outline-none"
+              style={{
+                background: 'var(--surface)',
+                borderColor: 'var(--border-strong)',
+                color: 'var(--fg)',
+              }}
+            />
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={pickingDir}
+                onClick={handlePickOutputDir}
+                className="px-2.5 py-1.5 rounded-lg border inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                style={{
+                  background: 'var(--surface)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--fg)',
+                }}
+              >
+                <FolderOpen className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+                {t.workbench.chooseDir}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleOpenFolder({ path: outputDir || defaultSavedDir })}
+                className="px-2.5 py-1.5 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                style={{ background: 'var(--surface-2)', color: 'var(--fg)' }}
+                title={t.workbench.openFolder}
+              >
+                {t.workbench.openFolder}
+              </button>
+              {outputDir.trim() && outputDir.trim() !== defaultSavedDir && (
+                <button
+                  type="button"
+                  disabled={savingDefaultDir}
+                  onClick={handleSaveDefaultDir}
+                  className="px-2.5 py-1.5 rounded-lg inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                  style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                >
+                  <Star className="w-3.5 h-3.5" />
+                  {t.workbench.setDefaultDir}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         <AnimatePresence initial={false}>
           {(showAdv || (kind === '小说' && mode === 'range')) && (
             <motion.div
@@ -379,6 +586,11 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ t, tasks, stats, o
 
       {/* Task Queue */}
       <div className="space-y-3">
+        {isLocal && tasks.length > 0 && (
+          <div className="text-[11px] px-1" style={{ color: 'var(--muted)' }}>
+            {t.workbench.contextHint}
+          </div>
+        )}
         {tasks.length === 0 ? (
           <div className="card-surface rounded-2xl p-10 text-center space-y-2">
             <Layers className="w-8 h-8 mx-auto opacity-40" />
@@ -393,6 +605,7 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ t, tasks, stats, o
               const pct = tot > 0 ? Math.min(100, Math.round((cur / tot) * 100)) : task.状态 === 'completed' ? 100 : 0
               const running = task.状态 === 'running' || task.状态 === 'pending'
               const col = statusColor(task.状态)
+              const folderHint = task.输出文件 || task.输出目录 || ''
               return (
                 <motion.div
                   key={task.id}
@@ -401,7 +614,11 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ t, tasks, stats, o
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, scale: 0.98 }}
                   transition={{ duration: 0.2 }}
-                  className="card-surface rounded-2xl p-4 space-y-3"
+                  onContextMenu={(e) => {
+                    e.preventDefault()
+                    setCtxMenu({ task, x: e.clientX, y: e.clientY })
+                  }}
+                  className="card-surface rounded-2xl p-4 space-y-3 transition-colors"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0 space-y-0.5 flex-1">
@@ -420,9 +637,33 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ t, tasks, stats, o
                       <div className="text-xs font-mono truncate" style={{ color: 'var(--muted)' }}>
                         {task.url}
                       </div>
+                      {isLocal && folderHint && (
+                        <div
+                          className="text-[11px] font-mono truncate inline-flex items-center gap-1 max-w-full"
+                          style={{ color: 'var(--muted)' }}
+                          title={folderHint}
+                        >
+                          <Folder className="w-3 h-3 shrink-0 opacity-75" />
+                          <span className="truncate">{folderHint}</span>
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-1.5 shrink-0">
+                      {isLocal && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleOpenFolder({ taskId: task.id, path: task.输出文件 || task.输出目录 || defaultSavedDir })
+                          }
+                          className="px-2.5 py-1.5 rounded-lg text-xs inline-flex items-center gap-1 cursor-pointer"
+                          style={{ background: 'var(--surface-2)', color: 'var(--fg)' }}
+                          title={t.workbench.openTargetFolder}
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+                          <span className="hidden sm:inline">{t.workbench.openFolder}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => setLogTask(task)}
@@ -464,6 +705,21 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ t, tasks, stats, o
                           </button>
                         </>
                       )}
+                      <button
+                        type="button"
+                        aria-haspopup="menu"
+                        aria-expanded={ctxMenu?.task.id === task.id}
+                        aria-label={`${t.workbench.moreActions}: ${task.标题 || task.url}`}
+                        onClick={(e) => {
+                          const rect = e.currentTarget.getBoundingClientRect()
+                          setCtxMenu({ task, x: rect.right - 180, y: rect.bottom + 6 })
+                        }}
+                        className="w-7 h-7 rounded-lg inline-flex items-center justify-center cursor-pointer"
+                        style={{ background: 'var(--surface-2)', color: 'var(--muted)' }}
+                        title={t.workbench.moreActions}
+                      >
+                        <MoreVertical className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   </div>
 
@@ -500,6 +756,16 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({ t, tasks, stats, o
           </AnimatePresence>
         )}
       </div>
+
+      {/* Task Right-Click / Action Popover Menu */}
+      <FloatingContextMenu
+        open={Boolean(ctxMenu)}
+        x={ctxMenu?.x ?? 0}
+        y={ctxMenu?.y ?? 0}
+        ariaLabel={ctxMenu ? `${t.workbench.moreActions}: ${ctxMenu.task.标题 || ctxMenu.task.url}` : t.workbench.moreActions}
+        items={ctxMenu ? buildTaskMenuItems(ctxMenu.task) : []}
+        onClose={() => setCtxMenu(null)}
+      />
 
       {/* Live SSE Log Modal */}
       <Modal

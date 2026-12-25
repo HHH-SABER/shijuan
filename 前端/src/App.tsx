@@ -418,9 +418,16 @@ export const App: React.FC = () => {
               transition={{ duration: 0.16, ease: 'easeOut' }}
             >
               {page === 'workbench' && (
-                <WorkbenchPage t={t} tasks={tasks} stats={stats} onRefresh={loadInitial} notify={notify} />
+                <WorkbenchPage
+                  t={t}
+                  tasks={tasks}
+                  stats={stats}
+                  overview={overview}
+                  onRefresh={loadInitial}
+                  notify={notify}
+                />
               )}
-              {page === 'library' && <LibraryPage t={t} notify={notify} />}
+              {page === 'library' && <LibraryPage t={t} overview={overview} notify={notify} />}
               {page === 'purify' && <PurifyPage t={t} notify={notify} />}
               {page === 'sites' && <SitesPage t={t} notify={notify} />}
               {page === 'history' && <HistoryPage t={t} notify={notify} />}
@@ -435,6 +442,7 @@ export const App: React.FC = () => {
                   motionEnabled={motionEnabled}
                   onMotionChange={setMotionEnabled}
                   overview={overview}
+                  onRefresh={loadInitial}
                   notify={notify}
                 />
               )}
