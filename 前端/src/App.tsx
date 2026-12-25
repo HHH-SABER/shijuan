@@ -161,6 +161,14 @@ export const App: React.FC = () => {
     }
   }, [authed, token])
 
+  const completedCount = tasks.filter((x) => x.状态 === 'completed').length
+  useEffect(() => {
+    if (!authed || completedCount === 0) return
+    apiFetch('/api/v1/admin/overview')
+      .then((ov) => setOverview(ov))
+      .catch(() => {})
+  }, [authed, completedCount])
+
   async function handleTokenSubmit(e: React.FormEvent) {
     e.preventDefault()
     const next = tokenInput.trim()
@@ -271,12 +279,19 @@ export const App: React.FC = () => {
     )
   }
 
-  const stats = overview?.统计 || {
+  const stats = {
     任务总数: tasks.length,
     运行中: tasks.filter((x) => x.状态 === 'running' || x.状态 === 'pending').length,
-    已完成: tasks.filter((x) => x.状态 === 'completed').length,
-    异常或中断: tasks.filter((x) => x.状态 === 'failed' || x.状态 === 'error' || x.状态 === 'interrupted').length,
-    书库数量: 0,
+    已完成: completedCount,
+    异常或中断: tasks.filter(
+      (x) =>
+        x.状态 === 'failed' ||
+        x.状态 === 'error' ||
+        x.状态 === 'interrupted' ||
+        x.状态 === 'stopped' ||
+        x.状态 === 'dead_pending',
+    ).length,
+    书库数量: overview?.统计?.书库数量 ?? 0,
   }
 
   return (

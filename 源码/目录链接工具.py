@@ -71,8 +71,146 @@ def _章节链接合正则(href: str, 站点正则: str) -> bool:
 # 折叠站"完整目录"入口的候选特征 (2026-10-12 折叠自救)
 完整目录_文本 = ('全部章节', '全部章节目录', '查看全部', '完整目录', '全部目录',
               '章节目录', '展开全部', '查看更多章节', '完整章节', '目录列表')
+单章回目录_精确文本 = ('目录', '回目录', '返回目录', '查看目录', '章节列表',
+                 'contents', 'tableofcontents')
 完整目录_href = ('indexlist', 'allchapter', 'chapterlist', 'all.html', '/mulu',
               'mulu.', 'list_all', 'full_list', 'alllist')
+
+
+def 提取候选书号(catalog_url: str) -> str:
+    """从目录页或章节页 URL 路径段提取最具代表性的数字书号 (供跨前缀同书章节匹配)。
+
+    规则:
+      - 如 `/index/73/73830/` → 取末段 `73830` (而非桶目录 `73`);
+      - 如 `/bookpage/64804/` → 取 `64804`;
+      - 如 `/files/72439/17666003.html` (末段为章节文件且倒数第二段为数字书号) → 取 `72439`;
+      - 如 `/book/12345.html` → 取 `12345`。
+    """
+    from urllib.parse import urlsplit
+    path = urlsplit(catalog_url or '').path or ''
+    raw_segs = [s for s in path.split('/') if s]
+    if not raw_segs:
+        return ''
+    # 情况 A: 末段是带扩展名的数字章节文件且倒数第二段是数字书号 (如 /files/72439/17666003.html)
+    last_is_file = bool(re.search(r'\.(?:html?|php|aspx?)$', raw_segs[-1], re.I))
+    if last_is_file and len(raw_segs) >= 2 and re.fullmatch(r'\d{2,}', raw_segs[-2]):
+        return raw_segs[-2]
+    # 情况 B: 清洗扩展名后取最右侧 ≥3 位纯数字段 (优先书号而非 1~2 位分类/页码桶)
+    cleaned = [re.sub(r'\.(?:html?|php|aspx?)$', '', s, flags=re.I) for s in raw_segs]
+    for seg in reversed(cleaned):
+        if re.fullmatch(r'\d{3,}', seg):
+            return seg
+        m = re.search(r'(\d{3,})', seg)
+        if m:
+            return m.group(1)
+    for seg in reversed(cleaned):
+        if re.fullmatch(r'\d{2,}', seg):
+            return seg
+    return ''
+
+
+_非章节路径前缀 = frozenset((
+    '/user', '/users', '/author', '/authors', '/tag', '/tags', '/sort',
+    '/category', '/login', '/register', '/bookcase', '/bookshelf', '/trace',
+    '/history', '/down', '/download', '/txt', '/comment', '/comments',
+    '/review', '/reviews', '/search', '/top', '/rank',
+))
+_优先章节前缀词 = ('read', 'chapter', 'chapters', 'volume', 'vol', 'files', 'book', 'novel', 'html', 'view', 'show')
+_跨前缀导航精确词 = frozenset((
+    '开始阅读', '立即阅读', '继续阅读', '加入书架', '收藏本书', '推荐本书',
+    '目录', '回目录', '返回目录', '章节目录', '全部章节', '返回书页',
+    '首页', '主页', '登录', '注册', '书架', '阅读记录', '上一页', '下一页',
+    '上一章', '下一章', '正序', '倒序', '切换', '直达底部', '顶部', '没有了',
+))
+
+
+def 智能提取同书章节链接(page_soup, catalog_url: str, base_url: str,
+                         章节正则: str = '') -> list:
+    """跨路径前缀同书章节提取兜底 (当目录前缀与章节前缀不一致时启用)。
+
+    典型场景:
+      - 目录 `/index/73/73830/` vs 章节 `/read/73830/2024170.html` (同页混有大量 `/books/<其他号>/...`)
+      - 目录 `/bookpage/64804/` vs 章节 `/volume/64804/1.html` (同页侧栏混有 `/volume/<其他书号>/...`)
+
+    安全边界:
+      - 严格要求同域 + 链接路径含 `/{书号}/` (或 `/{书号}_` / `/{书号}-`) 且后跟独立章节段;
+      - 绝不跨书号吸收侧栏推荐章节;
+      - 按 `(前缀, 书号)` 聚类, 选最优章节簇并去重保序返回 `[{'title', 'url'}, ...]`。
+    """
+    from urllib.parse import urljoin, urlsplit
+    book_id = 提取候选书号(catalog_url)
+    if not book_id or page_soup is None:
+        return []
+
+    cur_split = urlsplit(catalog_url or base_url or '')
+    cur_host = (cur_split.netloc or '').lower()
+    cur_norm = (catalog_url or '').rstrip('/')
+    # 匹配 /<可选前缀>/<book_id>/<章节段> (允许前缀为空如 /<book_id>/<chap>.html)
+    pat = re.compile(
+        rf'^(?P<prefix>(?:/[^/]+)*)/{re.escape(book_id)}/(?P<rest>[^/?#]+(?:\.[^/?#]+)?)/?$'
+    )
+
+    clusters: dict = {}
+    for a in page_soup.find_all('a', href=True):
+        href = (a.get('href') or '').strip()
+        if not href or href.startswith(('javascript:', '#', 'mailto:', 'tel:')):
+            continue
+        text = ' '.join((a.get_text() or '').split())
+        if len(text) < 2:
+            continue
+        compact = re.sub(r'\s+', '', text)
+        if compact in _跨前缀导航精确词 or any(w in text for w in ('正序', '倒序', '切换')):
+            continue
+
+        abs_url = urljoin(catalog_url or base_url or '', href)
+        sp = urlsplit(abs_url)
+        if sp.scheme not in ('http', 'https'):
+            continue
+        if cur_host and sp.netloc.lower() != cur_host:
+            continue
+        if abs_url.rstrip('/') == cur_norm:
+            continue
+        if _是非章节链接(abs_url, 含index前缀=True):
+            continue
+        if 章节正则 and not _章节链接合正则(abs_url, 章节正则):
+            continue
+
+        m = pat.match(sp.path or '')
+        if not m:
+            continue
+        prefix = (m.group('prefix') or '').lower()
+        rest = (m.group('rest') or '').lower()
+        if any(prefix == bad or prefix.startswith(bad + '/') for bad in _非章节路径前缀):
+            continue
+        # 过滤常见非章节子页 (如 /book/12345/info.html, /book/12345/index.html)
+        if rest in ('index.html', 'index.htm', 'info.html', 'list.html', 'all.html', 'dir.html', 'mulu.html'):
+            continue
+
+        bucket = clusters.setdefault(prefix, [])
+        bucket.append({'title': text, 'url': abs_url})
+
+    if not clusters:
+        return []
+
+    def _cluster_score(item):
+        prefix, rows = item
+        uniq_urls = len({r['url'] for r in rows})
+        bonus = 2 if any(k in prefix for k in _优先章节前缀词) else 0
+        html_ratio = sum(1 for r in rows if '.htm' in r['url'].lower()) / max(1, len(rows))
+        return (uniq_urls, bonus, html_ratio)
+
+    best_prefix, best_rows = max(clusters.items(), key=_cluster_score)
+    # 过滤掉纯导航/孤立单链接误命中 (要求至少 2 条不同章节, 或单条标题明确含章节标识)
+    dedup = []
+    seen = set()
+    for r in best_rows:
+        if r['url'] not in seen:
+            seen.add(r['url'])
+            dedup.append(r)
+    if len(dedup) == 1 and not re.search(r'(第.+[章回节卷话]|chapter|正文|（\d+）|\(\d+\))', dedup[0]['title'], re.I):
+        return []
+    _log.info(f"[跨前缀目录提取] 书号={book_id} 前缀='{best_prefix or '/'}' 命中 {len(dedup)} 个候选章节")
+    return dedup
 
 
 def _找完整目录链接(soup, catalog_url: str) -> str:
@@ -82,7 +220,8 @@ def _找完整目录链接(soup, catalog_url: str) -> str:
     中间章节收进"全部目录"子页/分页 —— 实测某站页面自述**另有约 126 章未展示**,
     而程序此前只会**告警**, 让用户自己去找那个入口。
 
-    判定: 锚文本命中常见措辞, **或** href 命中目录类特征 (很多站入口文字写"更多")。
+    判定: 锚文本命中常见措辞, **或** href 命中目录类特征 (很多站入口文字写"更多");
+    亦兼容单章页的 "目录"/"目 录"/"回目录" 返回同书目录页 (严格同域且含书号或父级目录)。
     安全: 只接受 http(s) 绝对化后的链接 (跳过 `javascript:`/`#`/`mailto:`),
     跳过指回当前页自身的链接; **同域优先** (跨域入口多半是推荐位)。
     """
@@ -91,8 +230,10 @@ def _找完整目录链接(soup, catalog_url: str) -> str:
         from urllib.parse import urljoin, urlsplit
         当前 = urlsplit(catalog_url or '')
         当前键 = (catalog_url or '').rstrip('/')
+        书号 = 提取候选书号(catalog_url)
         for a in soup.find_all('a', href=True):
             文本 = (a.get_text(strip=True) or '')
+            去空文本 = re.sub(r'\s+', '', 文本)
             href = (a.get('href') or '').strip()
             if not href or href.startswith(('javascript:', '#', 'mailto:', 'tel:')):
                 continue
@@ -102,13 +243,21 @@ def _找完整目录链接(soup, catalog_url: str) -> str:
                 continue
             if 绝对.rstrip('/') == 当前键:
                 continue                      # 指回本页 → 无意义
-            命中文本 = any(t in 文本 for t in 完整目录_文本)
+            if (分.path or '/').rstrip('/') == '':
+                continue                      # 站点根首页不是书目录
+            命中文本 = any(t in 去空文本 for t in 完整目录_文本)
             命中链接 = any(h in 绝对.lower() for h in 完整目录_href)
-            if not (命中文本 or 命中链接):
+            命中回目录 = (
+                分.netloc.lower() == 当前.netloc.lower()
+                and 去空文本.lower() in 单章回目录_精确文本
+                and (not 书号 or 书号 in (分.path or ''))
+            )
+            if not (命中文本 or 命中链接 or 命中回目录):
                 continue
-            # 排序键: 同域优先 → 文本命中优先 → 先出现者
+            # 排序键: 同域优先 → 完整目录文本优先 → href特征 → 单章回目录 → 先出现者
+            优先级 = 0 if 命中文本 else (1 if 命中链接 else 2)
             候选.append((0 if 分.netloc == 当前.netloc else 1,
-                       0 if 命中文本 else 1, len(候选), 绝对))
+                       优先级, len(候选), 绝对))
     except Exception as e:  # noqa: BLE001 — 必须留痕
         _log.debug(f'裸 except 吞异常: {type(e).__name__} (完整目录入口查找)')
     if not 候选:

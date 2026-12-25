@@ -179,9 +179,13 @@ def 检查页面(宿主, url, polite_delay=True):
             _log.info("请求重试耗尽, 返回空页面(交由调用方Selenium兜底)")
             return BeautifulSoup('', 'lxml')
 
-        # 尝试使用ignore模式解码
+        # 使用字符集统计探测解码 (BOM → meta校验 → UTF-8严格 → GB18030/Big5统计)
+        # 修复历史硬编码 utf-8 errors='ignore' 导致所有 GBK/GB2312 站全成乱码的问题
         try:
-            text = response.content.decode('utf-8', errors='ignore')
+            from 字符集探测 import 探测 as _探测编码, 解码 as _探测解码
+            _编码, _依据 = _探测编码(response.content)
+            text, _ = _探测解码(response.content)
+            _log.debug(f"[编码探测] {url} → {_编码} (依据={_依据})")
             # 原始 HTML 预览仅排障用; 此处每页 1 次 (含 500 字符正文), 保持
             # debug 级 —— INFO 级会随页数线性刷爆日志与 GUI 实时面板
             _log.debug(f"解码后内容前500个字符: {text[:500]}")
@@ -198,7 +202,7 @@ def 检查页面(宿主, url, polite_delay=True):
                     _接管soup = 宿主._尝试通用验证码接管(url)
                     if _接管soup is not None:
                         return _接管soup
-                response.encoding = 'utf-8'
+                response.encoding = _编码
                 if not _含挑战特征(text[:2000]):
                     with 宿主._inspect_cache_lock:
                         # 条目上限淘汰 (M2)

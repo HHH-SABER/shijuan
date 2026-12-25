@@ -1677,9 +1677,8 @@ class NovelSpider:
         Returns:
             list[dict]: [{'title': str, 'url': str}, ...] 可能为空列表
         """
+        from urllib.parse import urljoin
         chapters = []
-        
-        # 提取当前小说的URL路径部分，用于过滤章节链接
 
         # siteS: URL规范化 (在fetch之前), /infos/5556990/1/ → /infos/5556990.html
         # Wave 2 批次2: 站点专属目录URL规范化走适配器 (阶段 '目录规范化')
@@ -1786,23 +1785,30 @@ class NovelSpider:
                 _log.info("章节目录页面访问失败，尝试从当前页面提取")
         else:
             # 查找章节目录链接（验证链接URL包含小说ID，避免匹配到推荐链接）
-            # 从catalog_url提取小说ID用于验证
-            novel_id_match = re.search(r'/(\d{4,})', catalog_url)
-            novel_id = novel_id_match.group(1) if novel_id_match else ''
+            # 从catalog_url提取小说ID用于验证 (兼容 /index/73/73830/ 与 /files/72439/17666003.html)
+            from 目录链接工具 import 提取候选书号 as _提取候选书号
+            novel_id = _提取候选书号(catalog_url)
 
-            catalog_texts = ['章节目录', '全部章节', '章节列表', '目录']
+            catalog_texts = ['章节目录', '全部章节', '章节列表', '返回目录', '回目录', '目录']
             for text in catalog_texts:
-                links = soup.find_all('a', string=lambda s: s and text in s)
-                for link in links:
-                    href = link.get('href', '')
+                for link in soup.find_all('a', href=True):
+                    compact_txt = re.sub(r'\s+', '', link.get_text() or '')
+                    if not compact_txt or text not in compact_txt:
+                        continue
+                    href = (link.get('href') or '').strip()
+                    if not href or href.startswith(('javascript:', '#', 'mailto:')):
+                        continue
+                    abs_cand = urljoin(catalog_url, href)
+                    if abs_cand.rstrip('/') == catalog_url.rstrip('/'):
+                        continue
                     # 验证链接URL包含小说ID（避免匹配到推荐其他小说的链接）
-                    if novel_id and novel_id in href:
-                        catalog_link = href
+                    if novel_id and novel_id in abs_cand:
+                        catalog_link = abs_cand
                         _log.info(f"找到章节目录链接: {catalog_link} (验证小说ID: {novel_id})")
                         break
                     # 如果无法验证小说ID，且链接文本精确匹配（不是推荐链接）
-                    elif not novel_id and link.get_text().strip() == text:
-                        catalog_link = href
+                    elif not novel_id and compact_txt == text:
+                        catalog_link = abs_cand
                         _log.info(f"找到章节目录链接: {catalog_link}")
                         break
                 if catalog_link:
@@ -1819,12 +1825,15 @@ class NovelSpider:
                         href = link.get('href', '') or ''
                         if not href:
                             continue
-                        if novel_id and novel_id in href:
-                            catalog_link = href
+                        abs_cand = urljoin(catalog_url, href)
+                        if abs_cand.rstrip('/') == catalog_url.rstrip('/'):
+                            continue
+                        if novel_id and novel_id in abs_cand:
+                            catalog_link = abs_cand
                             _log.info(f"找到英文章节目录链接: {catalog_link} (验证小说ID: {novel_id})")
                             break
                         elif not novel_id and ' '.join(link.get_text().split()).lower() == _en_text:
-                            catalog_link = href
+                            catalog_link = abs_cand
                             _log.info(f"找到英文章节目录链接: {catalog_link}")
                             break
                     if catalog_link:
@@ -1833,20 +1842,26 @@ class NovelSpider:
             # 如果找到章节目录链接，访问该链接获取章节列表
             if catalog_link:
                 if not catalog_link.startswith('http'):
-                    catalog_link = self.base_url + catalog_link
+                    catalog_link = urljoin(catalog_url, catalog_link)
                 _log.info(f"访问章节目录页面: {catalog_link}")
                 catalog_soup = self.inspect_page(catalog_link)
-                soup = catalog_soup
+                if catalog_soup and catalog_soup.find('a', href=True):
+                    soup = catalog_soup
+                    # 跳到真实目录页后同步更新有效目录 URL 与小说路径前缀
+                    novel_path, novel_path_alt = _resolve_novel_paths(catalog_link)
+                else:
+                    catalog_link = None
         
+        effective_catalog_url = catalog_link or catalog_url
         # 处理分页（特别针对siteAJ等有分页的网站）
         # 对于siteP网站，使用/mulu/分页URL格式
         # Wave 2 批次2: 站点专属"目录分页URL"(探测后续目录页)走适配器
-        _附加页 = _站点策略(catalog_url, '目录分页URL', base_url=self.base_url,
+        _附加页 = _站点策略(effective_catalog_url, '目录分页URL', base_url=self.base_url,
                          起始URL=catalog_link, fetch=self.inspect_page)
         if _附加页:
             page_urls = list(_附加页)
         else:
-            page_urls = [catalog_url]
+            page_urls = [effective_catalog_url]
 
             # 查找分页链接 (仅识别明确的"下一页"文本; "下章/下一章节"指向下一章, 会误判分页)
             next_page_texts = ['下一页', '下一頁', '下一页>>', '>>']
@@ -1859,7 +1874,7 @@ class NovelSpider:
             if next_page_link:
                 next_page_url = next_page_link.get('href')
                 if not next_page_url.startswith('http'):
-                    next_page_url = self.base_url + next_page_url
+                    next_page_url = urljoin(effective_catalog_url, next_page_url)
                 page_urls.append(next_page_url)
 
                 # 继续查找下一页，最多查找30页 (长篇小说目录可能分页较多)
@@ -1875,7 +1890,7 @@ class NovelSpider:
                             break
                         next_page_url = next_page_link.get('href')
                         if not next_page_url.startswith('http'):
-                            next_page_url = self.base_url + next_page_url
+                            next_page_url = urljoin(effective_catalog_url, next_page_url)
                         if next_page_url not in page_urls:
                             page_urls.append(next_page_url)
                         else:
@@ -1886,9 +1901,13 @@ class NovelSpider:
         _log.info(f"找到 {len(page_urls)} 个分页页面")
         
         # 遍历所有分页页面
-        for page_url in page_urls:
+        for _pidx, page_url in enumerate(page_urls):
             _log.info(f"处理分页页面: {page_url}")
-            page_soup = self.inspect_page(page_url)
+            # 首页直接复用已获取的 soup (避免 _预渲染HTML 或跳转后的 catalog_soup 被旧缓存覆盖)
+            if _pidx == 0 and page_url == effective_catalog_url and soup is not None and soup.find():
+                page_soup = soup
+            else:
+                page_soup = self.inspect_page(page_url)
 
             # 尝试不同的常见章节列表选择器
             chapter_selectors = [
@@ -2129,6 +2148,16 @@ class NovelSpider:
                                     continue
                                 url = self._绝对化链接(href)
                                 chapters.append({'title': text, 'url': url})
+
+                # 跨路径前缀同书章节提取兜底 (例: 目录 /index/73/73830/ vs 章节 /read/73830/*.html,
+                # 或 目录 /bookpage/64804/ vs 章节 /volume/64804/*.html):
+                # 仅在既有选择器与前缀匹配均为 0 章时启用, 对现有可用站点零扰动
+                if not chapters:
+                    from 目录链接工具 import 智能提取同书章节链接 as _跨前缀提章
+                    _rescued = _跨前缀提章(page_soup, page_url, self.base_url, 章节正则=章节正则)
+                    if _rescued:
+                        chapters.extend(_rescued)
+                        _log.info(f"[跨前缀目录提取] 挽救成功: 从 {page_url} 提取 {len(_rescued)} 章")
                 
                 # 对于siteO网站，尝试直接从文本中提取链接
                 # Wave 2 批次2: 是否启用"文本提链"由适配器决定 (体为通用提链逻辑)
@@ -2174,16 +2203,18 @@ class NovelSpider:
         _log.info(f"\n[章节去重] 去重前共 {len(chapters)} 个章节")
         # 非章节导航链接(如"查看更多章节...")，需过滤掉
         nav_keywords = ['查看更多章节', '更多章节', '查看全部', '全部章节', '展开全部', '加载更多',
-                        '上一页', '下一页', '上一章', '下一章', '返回书页', '返回目录',
-                        '章节目录', '首页', '末页', '加入书架']
+                        '上一页', '下一页', '上一章', '下一章', '返回书页', '返回目录', '回目录',
+                        '章节目录', '目录', '首页', '末页', '加入书架', '开始阅读']
         unique_chapters = []
         seen_urls = set()
         duplicate_count = 0
         nav_filtered = 0
         for chap in chapters:
             title_stripped = chap['title'].strip()
-            # 过滤导航类链接(标题完全匹配导航关键词，或以"查看更多"开头)
-            if any(title_stripped == kw or title_stripped.startswith(kw) for kw in nav_keywords):
+            title_compact = re.sub(r'\s+', '', title_stripped)
+            # 过滤导航类链接(标题完全匹配导航关键词，或以"查看更多"开头; 兼容"目 录"带空格)
+            if any(title_stripped == kw or title_compact == kw or title_stripped.startswith(kw)
+                   for kw in nav_keywords if kw != '目录') or title_compact == '目录':
                 nav_filtered += 1
                 _log.info(f"[章节过滤] 移除导航链接: '{title_stripped[:30]}' -> {chap['url']}")
                 continue
@@ -2263,6 +2294,7 @@ class NovelSpider:
                     r'(\d+)节',    # X节
                     r'章节(\d+)',  # 章节X
                     r'(\d+)话',    # X话
+                    r'[（(](\d+)(?:[-~—]\d+)?[）)]',  # 书名（01-03）/ (04)
                 ]
 
                 for i, pattern in enumerate(patterns):
@@ -2298,6 +2330,9 @@ class NovelSpider:
                 url_patterns = [
                     r'/book/\d+/([\d]+)\.html',
                     r'/books/\d+/([\d]+)\.html',  # siteX格式
+                    r'/read/\d+/([\d]+)\.html',
+                    r'/volume/\d+/([\d]+)\.html',
+                    r'/files/\d+/([\d]+)\.html',
                     r'/chapter/([\d]+)',
                     r'/xs/([\d]+)',
                     r'/\d+_\d+/([\d]+)\.html',  # siteAJ格式
@@ -2351,13 +2386,13 @@ class NovelSpider:
 
         _折叠 = _目录折叠提示(soup, len(chapters))
         _可疑 = _目录列表可疑(chapters)
-        if _折叠 or _可疑:
+        if _折叠 or _可疑 or len(chapters) <= 2:
             if _折叠:
                 _log.warn(_折叠)
             if _可疑:
                 _log.warn(f'⚠️ 目录解析结果可疑: {_可疑}')
             if _折叠自救层 == 0:          # 只在顶层自救一次 (防递归)
-                chapters = self._折叠自救(soup, catalog_url, chapters, sort_chapters)
+                chapters = self._折叠自救(soup, effective_catalog_url, chapters, sort_chapters)
 
         # B 修法 (2026-10-13): 单条级兜底 —— A 判据未触发或自救后仍有孤立
         # 异常条 (推广链只一两条/不在最前) 时, 剔掉让真第 1 章露出来。
@@ -3997,17 +4032,22 @@ class NovelSpider:
                     # 爬取历史记录: 分页请求最终响应 (覆盖挑战解决后的真实内容)
                     self._记录请求(current_url, response, 0)
 
-                    # 统一编码检测 (适用于所有网站)
-                    # text 必须无条件初始化: 上方 try 失败且 soup 仍有效时,
-                    # 下面的兜底分支不会执行, text 会处于未绑定状态
-                    # (后续提取链依赖它做通用解密, 直接传参会 NameError)。
+                    # 统一编码检测 (优先使用 字符集探测.解码, 避免短 GBK 页被 apparent_encoding 误判)
                     text = ''
                     try:
-                        response.encoding = response.apparent_encoding
-                        text = response.text
+                        from 字符集探测 import 探测 as _探测编码, 解码 as _探测解码
+                        _enc, _ = _探测编码(response.content)
+                        text, _ = _探测解码(response.content)
+                        response.encoding = _enc
                         soup = BeautifulSoup(text, 'lxml')
                     except Exception as e:
-                        _log.debug(f'裸 except 吞异常: {type(e).__name__}')
+                        _log.debug(f'字符集探测解码异常, 回退 apparent_encoding: {type(e).__name__}')
+                        try:
+                            response.encoding = response.apparent_encoding
+                            text = response.text
+                            soup = BeautifulSoup(text, 'lxml')
+                        except Exception as e2:
+                            _log.debug(f'裸 except 吞异常: {type(e2).__name__}')
                     if not soup or not soup.find():
                         try:
                             import chardet
