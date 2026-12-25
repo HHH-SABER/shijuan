@@ -63,6 +63,18 @@ class Test桌面壳逻辑(unittest.TestCase):
         # 去掉合法 CRLF 后不应残留孤立 LF
         self.assertNotIn(b"\n", raw.replace(b"\r\n", b""), "启动现代界面.bat 存在裸 LF 换行")
 
+    def test_无控制台模式下后台启动uvicorn不因isatty崩溃(self):
+        """回归锁死: pythonw.exe / PyInstaller --noconsole 下 stdout/stderr 为 None 也能配置 uvicorn。"""
+        port = desktop_shell.选可用端口("127.0.0.1", 18795)
+        with mock.patch.object(sys, "stdout", None), \
+             mock.patch.object(sys, "stderr", None):
+            thread = 远控服务.后台启动(host="127.0.0.1", port=port, force=True)
+            try:
+                self.assertIsNotNone(thread, "无控制台模式下后台启动不得失败")
+                self.assertTrue(desktop_shell.等待后端就绪(port, timeout=6.0))
+            finally:
+                远控服务.停止后台()
+
     def test_构造入口地址编码token(self):
         url = desktop_shell.构造入口地址(8760, "abc+123/=", use_modern=True)
         self.assertTrue(url.startswith("http://127.0.0.1:8760/app?k="))

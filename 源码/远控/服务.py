@@ -250,8 +250,12 @@ def 后台启动(host: str = None, port: int = None, force: bool = False):
     _host = host or cfg.get("绑定", "0.0.0.0")
     _port = int(port or cfg.get("端口", 8760))
     try:
+        # log_config=None + access_log=False: 避免 pythonw.exe / PyInstaller --noconsole
+        # 下 sys.stderr 为 None 时 uvicorn DefaultFormatter 调 isatty() 报
+        # ValueError: Unable to configure formatter 'default'
         config = uvicorn.Config(app, host=_host, port=_port,
                                 log_level="warning", loop="asyncio", http="h11",
+                                log_config=None, access_log=False,
                                 timeout_graceful_shutdown=3)
         _server = uvicorn.Server(config)
     except Exception as e:

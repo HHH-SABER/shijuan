@@ -144,6 +144,7 @@ def 构建WiX命令(wix_exe: str, version: str, source_dir: Path, output_msi: Pa
         wix_exe,
         "build",
         "-arch", "x64",
+        "-pdbtype", "none",
         "-d", f"Version={规范化MSI版本(version)}",
         "-d", f"SourceDir={source_dir.resolve()}",
         "-o", str(output_msi.resolve()),

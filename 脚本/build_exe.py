@@ -340,6 +340,8 @@ def main():
                     help="界面入口: flet(默认兼容版, 含 /app 现代后端) / modern(轻量 WebView2 桌面壳)")
     _parser.add_argument("--installed-flag", action="store_true",
                     help="在 onedir 输出目录写入 installed.flag 标记安装模式 (默认由安装器写入)")
+    _parser.add_argument("--no-sync-docs", action="store_true",
+                    help="本地试打模式: 不改写 脚本/版本.json 与 CHANGELOG.md")
     _args = _parser.parse_args()
 
     _上次版本 = _读版本()
@@ -651,9 +653,25 @@ def main():
     if _args.ui == "flet":
         _extra_hi.extend(["flet_desktop", "pystray"])
     else:
+        # --ui modern (desktop_shell.py) 为轻入口惰性导入, 需显式收录核心业务与桌面壳依赖
+        _extra_hi.extend([
+            "爬虫", "正文抽取", "内容清洗", "内容质检器", "净化规则",
+            "质检报告生成", "sites_config", "书架", "爬取历史", "站点历史",
+            "网站清单", "死书处理", "选择器自愈", "界面偏好", "更新检查",
+            "插件安装", "漫画抓取", "漫画导出", "漫画任务", "品类执行器",
+            "分段抓取", "请求引擎", "反爬检测器", "速度自适应", "代理池",
+            "风控事件", "站点漂移检测", "dns_doh", "content_decoder",
+            "decrypt_utils", "captcha_module", "waf_captcha", "browser_driver",
+            "site_probe", "epub_exporter", "任务事件", "日志",
+            "gui_components.task_manager",
+        ])
+        cmd.extend(["--collect-submodules", "远控"])
         try:
             import webview as _wv  # noqa: F401
-            _extra_hi.append("webview")
+            cmd.extend(["--collect-all", "webview"])
+            cmd.extend(["--collect-all", "pythonnet"])
+            cmd.extend(["--collect-all", "clr_loader"])
+            log("[OK] Bundling pywebview + pythonnet + clr_loader (原生 WebView2 桌面壳)")
         except ImportError:
             log("[INFO] 当前环境未安装 pywebview, 现代桌面壳将自动降级到 Edge/Chrome 独立窗口模式")
     for hi in _extra_hi:
@@ -702,10 +720,13 @@ def main():
         sys.exit(code)
 
     log("[SUCCESS] Build finished OK!")
-    # M4: 版本号/CHANGELOG 在构建成功后才落盘 — 旧实现在 PyInstaller 之前就写,
-    # 打包失败后 版本.json 已消耗、CHANGELOG 顶部已被改写 → 下次成功打包跳号
-    _写版本(_新版本, _今天)
-    log(_同步CHANGELOG(_新版本, _今天))
+    if not _args.no_sync_docs:
+        # M4: 版本号/CHANGELOG 在构建成功后才落盘 — 旧实现在 PyInstaller 之前就写,
+        # 打包失败后 版本.json 已消耗、CHANGELOG 顶部已被改写 → 下次成功打包跳号
+        _写版本(_新版本, _今天)
+        log(_同步CHANGELOG(_新版本, _今天))
+    else:
+        log("[INFO] --no-sync-docs: 保持 版本.json 与 CHANGELOG.md 不变")
     # 清理临时版本文件 (避免污染项目根目录)
     try:
         os.remove(version_file)
