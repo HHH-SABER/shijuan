@@ -39,6 +39,14 @@ def _config_proxies():
     items = cfg.get("proxies") or []
     if isinstance(items, str):
         items = [x.strip() for x in items.split(",") if x.strip()]
+    else:
+        items = list(items)
+    avoidance_px = (cfg.get("avoidance") or {}).get("proxies") or []
+    if isinstance(avoidance_px, str):
+        avoidance_px = [x.strip() for x in avoidance_px.split(",") if x.strip()]
+    for px in avoidance_px:
+        if px and px not in items:
+            items.append(px)
     single = cfg.get("request_proxy") or ""
     if single and single not in items:
         items.append(single)

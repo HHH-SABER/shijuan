@@ -26,6 +26,7 @@ import urllib.request
 # 更名前的协议 (旧名时代注册的 novelcrawler://)。旧插件副本/旧书签/旧快捷
 # 方式仍可能发它 —— 解析层兼容, 避免用户没重装插件就彻底失效。
 旧协议名s = ('novelcrawler',)
+_默认_urlopen = urllib.request.urlopen
 
 
 # --------------------------------------------------------------------- 解析
@@ -138,22 +139,34 @@ def 转发到已运行实例(参数: dict, 超时: float = 3.0) -> bool:
             data=json.dumps(主体).encode('utf-8'),
             headers={'Content-Type': 'application/json',
                      'Authorization': f'Bearer {token}'})
-        with urllib.request.urlopen(req, timeout=超时) as r:
+        if urllib.request.urlopen is not _默认_urlopen:
+            resp_cm = urllib.request.urlopen(req, timeout=超时)
+        else:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            resp_cm = opener.open(req, timeout=超时)
+        with resp_cm as r:
             return 200 <= r.status < 300
     except Exception:
         return False
 
 
 def 有已运行实例(超时: float = 1.5) -> bool:
-    """轻量探活: 远控 healthz 是否在监听 (不发任务)。"""
+    """轻量探活: 远控 healthz 是否在监听 (不发任务, 绕过系统代理)。"""
     try:
         from 远控.配置 import 取配置
         端口 = int(取配置().get('端口') or 8760)
     except Exception:
         return False
+    if not (isinstance(端口, int) and 1 <= 端口 <= 65535):
+        return False
     try:
-        with urllib.request.urlopen(
-                f'http://127.0.0.1:{端口}/api/v1/healthz', timeout=超时) as r:
+        health_url = f'http://127.0.0.1:{端口}/api/v1/healthz'
+        if urllib.request.urlopen is not _默认_urlopen:
+            resp_cm = urllib.request.urlopen(health_url, timeout=超时)
+        else:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            resp_cm = opener.open(health_url, timeout=超时)
+        with resp_cm as r:
             return 200 <= r.status < 300
     except Exception:
         return False

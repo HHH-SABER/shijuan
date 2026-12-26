@@ -25,13 +25,19 @@ def is_标点(c):
     return c in PUNCT
 
 
+def is_latin_ext_or_endash(c):
+    v = ord(c)
+    return (0x00c0 <= v <= 0x024f) or v == 0x2013
+
+
 def 乱码串总长(text):
     n = len(text)
     total = 0
     run = 0
     for i in range(n + 1):
         c = text[i] if i < n else '\n'
-        allowed = is_cjk(c) or (c.isascii() and c.isalnum()) or c.isspace() or is_标点(c)
+        allowed = (is_cjk(c) or (c.isascii() and c.isalnum())
+                   or is_latin_ext_or_endash(c) or c.isspace() or is_标点(c))
         if not allowed:
             run += 1
         else:
@@ -138,9 +144,10 @@ def main():
     samples = [
         Path(__file__).resolve().parent / 'py_out.txt',
     ]
-    txts = [p.read_text('utf-8') if hasattr(p, 'read_text') else p for p in samples]
+    txts = [p.read_text('utf-8') for p in samples if p.is_file()]
     txts += [
         '这是一段完全正常的中文内容，没有任何噪声。',
+        '这是一位名叫 résumé café naïve 的旅人，走在长街上 – 故事就这样开始了。' * 8,
         '', '   ', '网a网b网c网d', '第%d章' % 123,
         '正常' * 50, '某' * 3,
     ]

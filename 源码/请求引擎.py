@@ -237,11 +237,22 @@ class 请求引擎管理器:
         # 可能丢 cookie (破坏 P1-8 的会话隔离)。引擎路径本身低频 (仅反爬机制命中),
         # 用进程级锁串行化, 保留连接复用同时消除竞态
         self._requests_lock = threading.Lock()
+        self._curl_lock = threading.Lock()
+        self._cloudscraper_lock = threading.Lock()
+        self._统计锁 = threading.Lock()
         # 修复(U15): 会话缓存曾"锁外建连" —— get 到 set 之间无保护, 并发 worker
         # 会各自 new 一个同 host 会话, 后被覆盖的那个永久泄漏 (无人 close)。
         # 单开一把锁保护三个缓存的读-改-写, 不与请求锁耦合。
         self._会话缓存锁 = threading.Lock()
         self._统计: Dict[str, int] = {}            # {引擎: 成功请求次数}
+
+    def _取统计锁(self):
+        """惰性取统计锁，兼容单测通过 __new__ 绕过 __init__ 的场景。"""
+        锁 = getattr(self, '_统计锁', None)
+        if 锁 is None:
+            锁 = threading.Lock()
+            self._统计锁 = 锁
+        return 锁
 
     def close(self):
         """释放全部缓存会话 (进程收尾/测试用; 管理器为进程级单例, 任务运行中勿调)"""
@@ -291,59 +302,72 @@ class 请求引擎管理器:
                   cookies=cookies, proxies=proxies, 支持重定向=支持重定向)
         if 响应 is None:
             # 修复(U1): 引擎"抛异常→返回 None"也必须计入失败。
-            # 旧实现只在 `响应 is not None` 分支里累计失败, 于是连接级失败
-            # (超时/DNS 解析失败/拒绝连接) 永不触发降级 —— cloudscraper 一直失败,
-            # 却永远轮不到 _选择引擎() 把它切到 curl_cffi。
-            self._失败计数[引擎] = self._失败计数.get(引擎, 0) + 1
+            with self._取统计锁():
+                self._失败计数[引擎] = self._失败计数.get(引擎, 0) + 1
+                _fc = self._失败计数[引擎]
             _log.info(f"[引擎] {引擎} 请求未成功(连接级), 连续失败 "
-                      f"{self._失败计数[引擎]}/{self._降级阈值}")
+                      f"{_fc}/{self._降级阈值}")
             return None
         # R05 地址安全终检: 最终 URL + 重定向链每一跳 (浏览器引擎无法逐跳, 终检兜底)
         _安全, _理由 = 校验响应(响应)
         if not _安全:
             _log.info(f"[地址安全] 拦截响应: {_理由} ({str(响应.url)[:80]})")
-            self._失败计数[引擎] = self._失败计数.get(引擎, 0) + 1
+            with self._取统计锁():
+                self._失败计数[引擎] = self._失败计数.get(引擎, 0) + 1
             return None
         if 响应.成功:
-            self._统计[引擎] = self._统计.get(引擎, 0) + 1
-            self._失败计数[引擎] = 0
+            with self._取统计锁():
+                self._统计[引擎] = self._统计.get(引擎, 0) + 1
+                self._失败计数[引擎] = 0
             self._记域名命中(url, 引擎)
         else:
-            self._失败计数[引擎] = self._失败计数.get(引擎, 0) + 1
+            with self._取统计锁():
+                self._失败计数[引擎] = self._失败计数.get(引擎, 0) + 1
         return 响应
 
     def 报告(self) -> str:
         """引擎使用统计 + 降级次数 (P8-C2 扩展, 供汇总报告展示)"""
+        with self._取统计锁():
+            统计快照 = dict(self._统计)
+            降级次数 = self._降级次数
         行 = []
-        if self._统计:
+        if 统计快照:
             行.append('引擎使用统计: ' + ', '.join(
-                f'{k}×{v}' for k, v in sorted(self._统计.items())))
-        if self._降级次数:
-            行.append(f'降级 {self._降级次数} 次')
+                f'{k}×{v}' for k, v in sorted(统计快照.items())))
+        if 降级次数:
+            行.append(f'降级 {降级次数} 次')
         return '; '.join(行)
 
     def _记域名命中(self, url: str, 引擎: str) -> None:
         """P8-C2: 记一次域名×引擎命中; 到间隔输出汇总行。"""
-        self._成功总数 += 1
-        域 = _统计域名(url)
-        if 域 not in self._域名统计 and len(self._域名统计) >= _域名统计上限:
-            域 = '(其他)'                # 上限保护: 长尾域名不再单独占桶
-        表 = self._域名统计.setdefault(域, {})
-        表[引擎] = 表.get(引擎, 0) + 1
-        if self._成功总数 % _汇总间隔 == 0:
+        需要汇总 = False
+        with self._取统计锁():
+            self._成功总数 += 1
+            域 = _统计域名(url)
+            if 域 not in self._域名统计 and len(self._域名统计) >= _域名统计上限:
+                域 = '(其他)'                # 上限保护: 长尾域名不再单独占桶
+            表 = self._域名统计.setdefault(域, {})
+            表[引擎] = 表.get(引擎, 0) + 1
+            需要汇总 = (self._成功总数 % _汇总间隔 == 0)
+        if 需要汇总:
             self._输出汇总()
 
     def _输出汇总(self) -> str:
         """层命中统计汇总行 (每 _汇总间隔 次成功一次, INFO 级可检索)。"""
-        self._汇总输出次数 += 1
-        层 = ', '.join(f'{k}×{v}' for k, v in sorted(self._统计.items())) or '(无)'
-        top = sorted(self._域名统计.items(),
+        with self._取统计锁():
+            self._汇总输出次数 += 1
+            次数 = self._汇总输出次数
+            统计快照 = dict(self._统计)
+            降级次数 = self._降级次数
+            域名快照 = {k: dict(v) for k, v in self._域名统计.items()}
+        层 = ', '.join(f'{k}×{v}' for k, v in sorted(统计快照.items())) or '(无)'
+        top = sorted(域名快照.items(),
                      key=lambda kv: -sum(kv[1].values()))[:3]
         域名 = ', '.join(
             f'{域}(' + '/'.join(f'{k}×{v}' for k, v in sorted(表.items())) + ')'
             for 域, 表 in top) or '(无)'
-        行 = (f'[引擎] 层命中统计#{self._汇总输出次数}: {层}; '
-              f'降级 {self._降级次数} 次; 域名Top3: {域名}')
+        行 = (f'[引擎] 层命中统计#{次数}: {层}; '
+              f'降级 {降级次数} 次; 域名Top3: {域名}')
         _log.info(行)
         return 行
 
@@ -417,11 +441,14 @@ class 请求引擎管理器:
                         # 可能映射到较旧指纹被新站点识破; chrome124 为稳定档
                         会话 = self._curl_cffi.Session(impersonate='chrome124')
                         self._curl_sessions[host] = 会话
-            resp = 会话.get(url, headers=headers, timeout=timeout, cookies=cookies,
-                            proxies=proxies, allow_redirects=支持重定向)
+            with self._curl_lock:
+                resp = 会话.get(url, headers=headers, timeout=timeout, cookies=cookies,
+                                proxies=proxies, allow_redirects=支持重定向)
+            _hist = [str(getattr(h, 'url', '')) for h in (getattr(resp, 'history', None) or []) if getattr(h, 'url', '')]
             return 引擎响应(
                 status_code=resp.status_code, headers=dict(resp.headers),
-                text=resp.text, content=resp.content, url=str(resp.url), 引擎='curl_cffi')
+                text=resp.text, content=resp.content, url=str(resp.url), 引擎='curl_cffi',
+                历史URL=_hist)
         except Exception as e:
             _log.info(f"[引擎] curl_cffi 请求异常: {e}")
             return None
@@ -440,11 +467,14 @@ class 请求引擎管理器:
                         # create_scraper 自带 Cloudflare 质询求解能力
                         会话 = self._cloudscraper.create_scraper()
                         self._cloudscraper_sessions[host] = 会话
-            resp = 会话.get(url, headers=headers, timeout=timeout, cookies=cookies,
-                            proxies=proxies, allow_redirects=支持重定向)
+            with self._cloudscraper_lock:
+                resp = 会话.get(url, headers=headers, timeout=timeout, cookies=cookies,
+                                proxies=proxies, allow_redirects=支持重定向)
+            _hist = [str(getattr(h, 'url', '')) for h in (getattr(resp, 'history', None) or []) if getattr(h, 'url', '')]
             return 引擎响应(
                 status_code=resp.status_code, headers=dict(resp.headers),
-                text=resp.text, content=resp.content, url=resp.url, 引擎='cloudscraper')
+                text=resp.text, content=resp.content, url=resp.url, 引擎='cloudscraper',
+                历史URL=_hist)
         except Exception as e:
             _log.info(f"[引擎] cloudscraper 请求异常: {e}")
             return None

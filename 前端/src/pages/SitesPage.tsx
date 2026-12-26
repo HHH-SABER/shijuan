@@ -42,11 +42,13 @@ export const SitesPage: React.FC<SitesPageProps> = ({ t, notify }) => {
     e.preventDefault()
     if (!domain.trim()) return
     try {
+      const sel = selector.trim()
       await apiFetch('/api/v1/admin/sites', {
         method: 'POST',
         body: JSON.stringify({
           domain: domain.trim().toLowerCase(),
-          content_selector: selector.trim() || undefined,
+          content_selector: sel || undefined,
+          content_selectors: sel ? [sel] : [],
         }),
       })
       setDomain('')
@@ -96,6 +98,8 @@ export const SitesPage: React.FC<SitesPageProps> = ({ t, notify }) => {
           <button
             type="button"
             onClick={loadAll}
+            aria-label={t.common.refresh}
+            title={t.common.refresh}
             className="p-2 rounded-xl border cursor-pointer"
             style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
           >
@@ -152,12 +156,16 @@ export const SitesPage: React.FC<SitesPageProps> = ({ t, notify }) => {
                 <div className="min-w-0">
                   <div className="font-mono font-semibold truncate">{s.domain}</div>
                   <div className="font-mono truncate mt-0.5" style={{ color: 'var(--muted)' }}>
-                    {s.content_selector || JSON.stringify(s).slice(0, 60)}
+                    {(Array.isArray(s.content_selectors) && s.content_selectors.length > 0
+                      ? s.content_selectors.join(', ')
+                      : s.content_selector) || JSON.stringify(s).slice(0, 60)}
                   </div>
                 </div>
                 <button
                   type="button"
                   onClick={() => handleDelete(s.domain)}
+                  aria-label={`${t.common.delete}: ${s.domain}`}
+                  title={t.common.delete}
                   className="p-1.5 rounded-lg cursor-pointer shrink-0"
                   style={{ color: 'var(--danger)' }}
                 >

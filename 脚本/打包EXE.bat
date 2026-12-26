@@ -5,7 +5,8 @@ chcp 936 >nul 2>&1
 cd /d "%~dp0.."
 title Novel Crawler EXE Build
 
-set "PY=%~dp0..\.venv\Scripts\python.exe"
+set "PY=%~dp0..\.runtime\python314\python.exe"
+if not exist "%PY%" set "PY=%~dp0..\.venv\Scripts\python.exe"
 if not exist "%PY%" (
     where python >nul 2>nul
     if errorlevel 1 (
@@ -16,17 +17,17 @@ if not exist "%PY%" (
     for /f "tokens=*" %%i in ('where python') do set "PY=%%i"
 )
 
-"%PY%" "%~dp0build_exe.py"
+"%PY%" "%~dp0build_exe.py" %*
 set EXITCODE=%ERRORLEVEL%
 
 if not "%EXITCODE%"=="0" (
     echo.
-    echo [ERROR] Build failed. Exit code %EXITCODE%. Details in build_log.txt
+    echo [ERROR] Build failed. Exit code %EXITCODE%. Details in _agent\build_log.txt
     pause
     exit /b 1
 )
 
 echo.
-echo Build SUCCESS. Details in build_log.txt
+echo Build SUCCESS. Details in _agent\build_log.txt
 pause
 endlocal

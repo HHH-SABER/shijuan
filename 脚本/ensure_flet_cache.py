@@ -173,9 +173,13 @@ def main():
     log("Shijuan - Flet Client Pre-Download & Cache")
     log("=" * 56)
 
-    if CACHE_DIR.exists():
+    if (CACHE_DIR / "flet.exe").is_file():
         log(f"[OK] Already cached -> {CACHE_DIR}")
         return 0
+    if CACHE_DIR.exists():
+        log(f"[WARN] Cache dir exists but missing flet.exe, refreshing -> {CACHE_DIR}")
+        import shutil as _sh
+        _sh.rmtree(CACHE_DIR, ignore_errors=True)
     log(f"[INFO] Target cache : {CACHE_DIR}")
     log(f"[INFO] Artifact     : {ARTIFACT} v{FLET_VERSION}")
     log("")
@@ -220,8 +224,8 @@ def main():
     max_attempts = max(6, 2 * len(queue))
     attempts = 0
     cursor = 0
-    while attempts < max_attempts and cursor < len(queue):
-        url = queue[cursor]
+    while attempts < max_attempts and queue:
+        url = queue[cursor % len(queue)]
         # allow retry each mirror twice: wrap around cursor until we've done all twice
         attempts += 1
         log(f"  Attempt {attempts}/{max_attempts}  via {urllib.parse.urlparse(url).hostname}")
@@ -231,16 +235,21 @@ def main():
             size = download(url, str(archive))
             # flet-windows.zip full binary is ~38..110MB depending on flavor/version
             if size and size >= 20_000_000:
+                import hashlib as _hl
+                _h = _hl.sha256()
+                with archive.open("rb") as _af:
+                    for _ck in iter(lambda: _af.read(1024 * 1024), b""):
+                        _h.update(_ck)
+                log(f"  OK {size/1048576:.1f} MB (sha256={_h.hexdigest()[:16]}...)")
                 ok = True
-                log(f"  OK {size/1048576:.1f} MB")
                 break
             log(f"  Result too small ({size/1024:.0f} KB) - likely error HTML. Try next mirror.")
             archive.unlink(missing_ok=True)
-            cursor += 1
+            cursor = (cursor + 1) % len(queue)
         except Exception as exc:
             log(f"  FAIL {exc.__class__.__name__}: {exc}")
             archive.unlink(missing_ok=True)
-            cursor += 1
+            cursor = (cursor + 1) % len(queue)
 
     if not ok:
         import shutil as _s

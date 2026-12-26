@@ -108,7 +108,8 @@ def 清洗文件(输入路径, 输出路径, 重编号=True):
         for 段 in 段落:
             出, 统计 = 清洗(段)
             for k, v in 统计.items():
-                报告['清洗统计'][k] = 报告['清洗统计'].get(k, 0) + v
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    报告['清洗统计'][k] = 报告['清洗统计'].get(k, 0) + v
             行文集 = [x.strip() for x in (出 or '').split('\n') if x.strip()]
             # 章名残片 (非首段): 段落归一后等于**任一**章标题 → 是采集器粘进来的章名
             过滤后 = []

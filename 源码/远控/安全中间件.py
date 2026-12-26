@@ -19,6 +19,7 @@
      在 远控配置.json 的 `允许主机` 里加，不用改代码。
 """
 import ipaddress
+import sys
 import threading
 import time
 from typing import Dict, List
@@ -60,7 +61,46 @@ class 安全头中间件(BaseHTTPMiddleware):
 
 # ---- R-M02 Host 校验 --------------------------------------------------
 _本机别名 = frozenset({'localhost', 'testserver', 'ip6-localhost'})
+_本机直连主机 = frozenset({'127.0.0.1', '::1', 'localhost', 'ip6-localhost'})
+_反代转发头 = (
+    'x-forwarded-for', 'x-forwarded-host', 'x-real-ip', 'forwarded',
+    'tailscale-user-login', 'tailscale-user-name', 'tailscale-user-profile-pic',
+)
 _放行后缀 = ('.ts.net', '.local', '.localhost')
+
+
+def _测试模式() -> bool:
+    return ('unittest' in sys.modules) or ('pytest' in sys.modules)
+
+
+def 是否真实本机请求(request, 允许测试客户端: bool = True) -> bool:
+    """判定请求是否真正来自本机桌面直连（防 Tailscale serve / 本机反代穿透）。
+
+    要求同时满足:
+      1. TCP 来源 IP 为回环 (127.0.0.1 / ::1 / localhost，测试期可选允许 testclient)；
+      2. 不含任何反代/Tailscale 转发头 (X-Forwarded-For / Forwarded / Tailscale-User-*)；
+      3. 若携带 Host 头，其主机名必须为回环/本机别名 (排除 *.ts.net 与局域网 IP；仅测试期放行 testserver)。
+    """
+    in_test = _测试模式()
+    client_host = str(getattr(getattr(request, 'client', None), 'host', '') or '').strip().lower()
+    allowed_clients = {'127.0.0.1', '::1', 'localhost'}
+    if 允许测试客户端 and in_test:
+        allowed_clients.add('testclient')
+    if client_host not in allowed_clients:
+        return False
+    headers = getattr(request, 'headers', None) or {}
+    for h in _反代转发头:
+        if headers.get(h):
+            return False
+    host_raw = headers.get('host', '')
+    if host_raw:
+        主机 = _取主机名(host_raw)
+        ok_hosts = set(_本机直连主机)
+        if in_test:
+            ok_hosts.add('testserver')
+        if 主机 not in ok_hosts:
+            return False
+    return True
 
 
 def _取主机名(host头: str) -> str:
@@ -131,12 +171,27 @@ class 失败限流中间件(BaseHTTPMiddleware):
         self._锁 = threading.Lock()
 
     def _客户端(self, request) -> str:
-        return (request.client.host if request.client else '') or '未知'
+        ip = (request.client.host if request.client else '') or '未知'
+        # 本机反代 (如 tailscale serve) 转发的远端请求独立记桶，避免外网爆破反杀本机桌面端
+        if ip in ('127.0.0.1', '::1'):
+            xff = (request.headers.get('x-forwarded-for') or '').split(',')[0].strip()
+            ts_user = (request.headers.get('tailscale-user-login') or '').strip()
+            if xff:
+                return f'fwd:{xff}'
+            if ts_user:
+                return f'ts:{ts_user}'
+        return ip
 
     def _是否超限(self, 客户端: str, now: float) -> bool:
         with self._锁:
-            最近 = [t for t in self._记录.get(客户端, ()) if now - t < _窗口秒]
-            self._记录[客户端] = 最近
+            原有 = self._记录.get(客户端)
+            if not 原有:
+                return False
+            最近 = [t for t in 原有 if now - t < _窗口秒]
+            if 最近:
+                self._记录[客户端] = 最近
+            else:
+                self._记录.pop(客户端, None)
             return len(最近) >= _失败上限
 
     def _记失败(self, 客户端: str, now: float) -> None:
@@ -164,7 +219,10 @@ class 失败限流中间件(BaseHTTPMiddleware):
             return JSONResponse({'detail': '认证失败次数过多，请稍后重试'},
                                 status_code=429)
         response = await call_next(request)
-        if response.status_code == 401:
+        # /api/v1/ext/* 错 token 沿用历史 403 状态码，同样纳入认证失败限流防爆破
+        if response.status_code == 401 or (
+            response.status_code == 403 and request.url.path.startswith('/api/v1/ext/')
+        ):
             self._记失败(客户端, now)
         return response
 

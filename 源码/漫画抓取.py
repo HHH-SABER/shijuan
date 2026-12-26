@@ -4,12 +4,10 @@
 与网文主链路**完全独立**: 独立模块、独立命令行、独立输出目录
 （`抓取结果/漫画/<书名>/`），出问题可整体弃用，不影响小说抓取。
 
-站点适配现状（2026-11-09 实测画质/完整性）:
-  · manwang  漫网  47 章(全) / 22 页 / 900×1279 / 免登录 —— **首选**
-    图列表由 `pic-v2.js` 客户端生成 ⇒ 每章需渲染取 `img[data-src]`
-  · tuku     图库  63 章(含分段) / 19 页 / 640×910 / 免登录 —— 备选
-    直连 HTTP，图片 URL 带签名参数(cid/key)，从章节 HTML 正则可取
-  · 其余站(neosek/manhuatuan/hanabimanga) 见 文档/实施计划.md §H 评估结论
+站点适配现状（2026-11-09 实测画质/完整性，真实站点配置外置 `站点适配_本地/漫画站点.json`）:
+  · 站点族 A（动态脚本渲染）: 图列表由客户端脚本生成 ⇒ 每章需渲染取 `img[data-src]`
+  · 站点族 B（直连静态 HTML）: 图片 URL 带签名参数，从章节 HTML 正则可取
+  · 其余站点评估结论见 文档/实施计划.md §H
 
 合规: 仅供个人阅读备份，限速 0.35s/张、串行、不重试轰炸；不二次分发。
 """
@@ -288,11 +286,20 @@ def _记爬取历史(url: str, 状态码: int, 耗时秒: float,
         _dbg('漫画抓取', f'爬取历史记录失败(忽略): {type(_e).__name__}: {_e}')
 
 
+def _安全目录名(名称: str, 兜底: str = '未命名') -> str:
+    """清理路径分隔符/控制字符/保留设备名与穿越段，防止漫画标题越界写盘。"""
+    s = re.sub(r'[\\/:*?"<>|\r\n\t]+', '_', str(名称 or '')).strip('_. ')
+    s = s.replace('..', '_')
+    if not s or re.fullmatch(r'(?i)(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?', s):
+        s = f'_{s}' if s else 兜底
+    return s
+
+
 def _刷爬取历史() -> None:
     """尝试强制刷新爬取历史到磁盘。"""
     try:
         from 爬取历史 import 取爬取历史
-        取爬取历史().flush(force=True)
+        取爬取历史().flush()
     except Exception as _e:
         _dbg('漫画抓取', f'爬取历史刷盘失败(忽略): {type(_e).__name__}: {_e}')
 
@@ -307,6 +314,8 @@ def 抓整本(详情url: str, 输出根: Path, 章范围: Optional[Tuple[int, in
     立即调用（任务表可提前显示标题, 不必等整本跑完）。两者都是可选参数,
     CLI 与既有单元测试不受影响。
     """
+    from sites_config import validate_public_url
+    validate_public_url(详情url)
     站名 = 识别站点(详情url)
     if not 站名:
          raise ValueError(
@@ -315,36 +324,36 @@ def 抓整本(详情url: str, 输出根: Path, 章范围: Optional[Tuple[int, in
     站 = 加载站点表()[站名]
     会话 = requests.Session()
     会话.headers.update({'User-Agent': UA})
-    日志(f'[站点] {站名}；详情页 {详情url}')
-
-    详情HTML = 会话.get(详情url, timeout=30).text
-    章节s = 解析章节列表(详情HTML, 详情url, 站名)
-    if not 章节s:
-        raise RuntimeError('未解析到任何章节链接（站点结构可能变了）')
-    日志(f'[章节] 共 {len(章节s)} 话')
-
-    if 章范围:
-        起, 止 = 章范围
-        章节s = [c for c in 章节s if 起 <= c.序号 <= 止]
-        日志(f'[范围] 只抓第 {起}-{止} 话 → {len(章节s)} 话')
-
-    # 书名取自 <title> 首段
-    m = re.search(r'<title[^>]*>(.*?)</title>', 详情HTML, re.S)
-    书名 = re.split(r'[_\-—|]', (m.group(1) if m else '漫画').strip())[0].strip() or '漫画'
-    书名 = re.sub(r'[\\/:*?"<>|]', '_', 书名)
-    输出目录 = 输出根 / 书名
-    输出目录.mkdir(parents=True, exist_ok=True)
-    日志(f'[书名] {书名}')
-    if 标题回调:
-        标题回调(书名)
-
-    状态 = 加载状态(输出目录)
     驱动 = None
-    已停止 = False
-    总成功 = 总跳过 = 总页 = 0
-    跳过话数 = 新增话数 = 0
-    已渲染章数 = 0      # 浏览器每跑 N 章就重建一次 (见下)
     try:
+        日志(f'[站点] {站名}；详情页 {详情url}')
+
+        详情HTML = 会话.get(详情url, timeout=30).text
+        章节s = 解析章节列表(详情HTML, 详情url, 站名)
+        if not 章节s:
+            raise RuntimeError('未解析到任何章节链接（站点结构可能变了）')
+        日志(f'[章节] 共 {len(章节s)} 话')
+
+        if 章范围:
+            起, 止 = 章范围
+            章节s = [c for c in 章节s if 起 <= c.序号 <= 止]
+            日志(f'[范围] 只抓第 {起}-{止} 话 → {len(章节s)} 话')
+
+        # 书名取自 <title> 首段
+        m = re.search(r'<title[^>]*>(.*?)</title>', 详情HTML, re.S)
+        书名 = re.split(r'[_\-—|]', (m.group(1) if m else '漫画').strip())[0].strip() or '漫画'
+        书名 = _安全目录名(书名, '漫画')
+        输出目录 = Path(输出根) / 书名
+        输出目录.mkdir(parents=True, exist_ok=True)
+        日志(f'[书名] {书名}')
+        if 标题回调:
+            标题回调(书名)
+
+        状态 = 加载状态(输出目录)
+        已停止 = False
+        总成功 = 总跳过 = 总页 = 0
+        跳过话数 = 新增话数 = 0
+        已渲染章数 = 0      # 浏览器每跑 N 章就重建一次 (见下)
         for 章 in 章节s:
             if 停止事件 is not None and 停止事件.is_set():
                 已停止 = True
@@ -359,10 +368,8 @@ def 抓整本(详情url: str, 输出根: Path, 章范围: Optional[Tuple[int, in
                     日志(f'[第{章.序号}/{len(章节s)}话] 增量跳过 (已有 {已有页} 页)')
                     continue
             章开始 = time.monotonic()
+            validate_public_url(章.url)
             if 站.需渲染:
-                # 长任务稳定性 (2026-11-10 实测): 同一浏览器连续渲染约 30 章后
-                # 会退化 —— 之后每章都取不到图, 而重开浏览器立刻恢复。故每 15
-                # 章主动重建一次, 把退化窗口掐在发生之前。
                 if 驱动 is not None and 已渲染章数 >= 15:
                     日志('[维护] 重建浏览器 (已连续渲染 %d 章)' % 已渲染章数)
                     try:
@@ -374,7 +381,6 @@ def 抓整本(详情url: str, 输出根: Path, 章范围: Optional[Tuple[int, in
                 urls, 驱动 = 渲染取图(章.url, 站名, 驱动)
                 已渲染章数 += 1
                 if not urls:
-                    # 兜底: 仍在退化窗口内 → 重建后重试一次
                     日志(f'[重试] 第{章.序号}话取图为空, 重建浏览器重试…')
                     try:
                         驱动.quit()
@@ -393,7 +399,8 @@ def 抓整本(详情url: str, 输出根: Path, 章范围: Optional[Tuple[int, in
                     _记爬取历史(章.url, 0, time.monotonic() - 章开始,
                                 b'', '未取到图片')
                 continue
-            目录 = 输出目录 / f'{章.序号:03d}_{章.标题[:20]}'
+            安全话名 = _安全目录名(章.标题[:20], f'话{章.序号}')
+            目录 = 输出目录 / f'{章.序号:03d}_{安全话名}'
             成功, 跳过 = 下载章节图片(urls, 目录, 会话, 章.url, 间隔, 日志,
                                     停止事件=停止事件)
             总成功 += 成功
@@ -430,6 +437,10 @@ def 抓整本(详情url: str, 输出根: Path, 章范围: Optional[Tuple[int, in
                 驱动.quit()
             except Exception:
                 pass    # 刻意静默: 浏览器收尾失败不影响已下载结果
+        try:
+            会话.close()
+        except Exception:
+            pass    # 刻意静默: HTTP 会话收尾关闭失败不影响已下载结果
         if 记历史:
             _刷爬取历史()
 

@@ -16,6 +16,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -183,8 +184,10 @@ def 安装(浏览器: str) -> dict:
                 m['name'] = f'拾卷 · 凭据中继（{名} 版）'
                 m['description'] = (f'把当前网站的登录 Cookie 推送给本机拾卷'
                                     f'（{名} 版，仅限白名单站点）')
-                清单.write_text(_json.dumps(m, ensure_ascii=False, indent=2) + '\n',
-                              encoding='utf-8')
+                tmp_m = 清单.with_name(f'{清单.name}.tmp.{os.getpid()}')
+                tmp_m.write_text(_json.dumps(m, ensure_ascii=False, indent=2) + '\n',
+                                 encoding='utf-8')
+                os.replace(tmp_m, 清单)
     except Exception as e:
         _log.info(f'[插件安装] 清单改写失败 (不影响加载): {type(e).__name__}: {e}')
 
@@ -370,13 +373,21 @@ def 心跳路径() -> str:
 
 
 def 记心跳(来源: str = '') -> None:
-    """插件每次调用接口时由服务端调用 (插件在线证据)。"""
+    """插件每次调用接口时由服务端调用 (插件在线证据, 原子写防读半截)。"""
+    tmp = None
     try:
         p = Path(心跳路径())
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps({'ts': time.time(), '来源': 来源}, ensure_ascii=False),
-                     encoding='utf-8')
+        tmp = p.with_name(f'{p.name}.tmp.{os.getpid()}.{threading.get_ident()}')
+        tmp.write_text(json.dumps({'ts': time.time(), '来源': 来源}, ensure_ascii=False),
+                       encoding='utf-8')
+        os.replace(tmp, p)
     except OSError as e:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass    # 刻意静默: 心跳临时文件清理失败由外层 debug 日志记录
         _log.debug(f'[插件安装] 心跳写入失败: {type(e).__name__}: {e}')
 
 

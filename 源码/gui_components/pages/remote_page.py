@@ -321,7 +321,12 @@ class RemotePage:
             return
         import webbrowser
         from urllib.parse import quote
-        地址 = (info.get("地址") or "http://127.0.0.1:8760/").rstrip("/")
+        try:
+            from 远控.配置 import 取配置 as _取远控配置
+            _默认端口 = int((_取远控配置() or {}).get("端口") or 8760)
+        except Exception:
+            _默认端口 = 8760
+        地址 = (info.get("地址") or f"http://127.0.0.1:{_默认端口}/").rstrip("/")
         webbrowser.open(f"{地址}/tutorial?k={quote(token)}")
 
     # ---------------------------------------------------------------- 信息行

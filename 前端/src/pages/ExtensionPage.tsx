@@ -11,6 +11,7 @@ export const ExtensionPage: React.FC<ExtensionPageProps> = ({ t, notify }) => {
   const [whitelistText, setWhitelistText] = useState('')
   const [items, setItems] = useState<any[]>([])
   const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
 
   async function loadAll() {
     setLoading(true)
@@ -30,9 +31,18 @@ export const ExtensionPage: React.FC<ExtensionPageProps> = ({ t, notify }) => {
 
   useEffect(() => {
     loadAll()
+    const onDomPushed = () => {
+      apiFetch('/api/v1/ext/dom/recent')
+        .then((dRes) => setItems(dRes.条目 || []))
+        .catch(() => {})
+    }
+    window.addEventListener('shijuan:ext-dom', onDomPushed)
+    return () => window.removeEventListener('shijuan:ext-dom', onDomPushed)
   }, [])
 
   async function saveWhitelist() {
+    if (saving) return
+    setSaving(true)
     const domains = whitelistText
       .split(/[\n,，;；]+/)
       .map((x) => x.trim())
@@ -46,6 +56,8 @@ export const ExtensionPage: React.FC<ExtensionPageProps> = ({ t, notify }) => {
       loadAll()
     } catch (err: any) {
       notify(err?.message || 'Error', 'err')
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -61,6 +73,8 @@ export const ExtensionPage: React.FC<ExtensionPageProps> = ({ t, notify }) => {
         <button
           type="button"
           onClick={loadAll}
+          aria-label={t.common.refresh}
+          title={t.common.refresh}
           className="p-2 rounded-xl border cursor-pointer"
           style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
         >
@@ -76,8 +90,9 @@ export const ExtensionPage: React.FC<ExtensionPageProps> = ({ t, notify }) => {
           </h3>
           <button
             type="button"
+            disabled={saving}
             onClick={saveWhitelist}
-            className="px-3.5 py-1.5 rounded-xl font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            className="px-3.5 py-1.5 rounded-xl font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
           >
             <Save className="w-3.5 h-3.5" />
@@ -111,7 +126,7 @@ export const ExtensionPage: React.FC<ExtensionPageProps> = ({ t, notify }) => {
                   {it.domain} · {it.kind}
                 </span>
               </div>
-              {it.extract_meta && (
+              {it.extract_meta && Object.keys(it.extract_meta).length > 0 && (
                 <div className="flex flex-wrap gap-3 font-mono" style={{ color: 'var(--muted)' }}>
                   <span>
                     {t.extension.lang}: {it.extract_meta.语种 || '—'}

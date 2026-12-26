@@ -20,12 +20,12 @@ import sys
 
 def _系统剪贴板命令(文本: str) -> bool:
     try:
-        subprocess.run(
+        r = subprocess.run(
             ['powershell', '-NoProfile', '-Command', 'Set-Clipboard -Value $env:NC_CLIP'],
             env={**os.environ, 'NC_CLIP': 文本}, timeout=10,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        return True
+        return r.returncode == 0
     except Exception:
         return False
 

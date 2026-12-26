@@ -21,14 +21,17 @@ sys.path.insert(0, str(ROOT / '源码'))
 from content_decoder import decode_data  # noqa: E402
 
 _samples = []
-raw = (ROOT / '测试样本' / 'codepoint_sample.book').read_text('utf-8')
-real, _method = decode_data(raw)
-_samples.append(('real_codepoint', real))
+_sample_file = ROOT / '测试样本_本地' / 'codepoint_sample.book'
+if _sample_file.is_file():
+    raw = _sample_file.read_text('utf-8')
+    real, _method = decode_data(raw)
+    _samples.append(('real_codepoint', real))
 _samples += [
     ('empty', ''),
     ('blank', '   '),
     ('short', '这是很短。'),
     ('normal_filled', '第5章正常中文内容，标点齐全、长度充足，用于通过性校验。' * 8),
+    ('latin_ext_mixed', '这是一位名叫 résumé café naïve 的旅人，走在长街上 – 故事就这样开始了。' * 8),
     ('garbage', '网a网b网c网d' * 5),
     ('punct_heavy', '，，，，！！！！————……' * 10),
 ]

@@ -42,7 +42,7 @@ except (ImportError, OSError):
 
 # 常见的数据文件引用模式: (正则, 说明)
 # 数据文件常见后缀: .xs / .book / .data / .txt / .json
-# 2026-10-03: 补 word —— lukutxt 系阅读站 (胡来书吧等) 的章节页只有
+# 2026-10-03: 补 word —— 某类数据文件阅读站的章节页只有
 # `章节内容加载中` 占位, 正文由 initTxt("//j.<主域>/data/chapter/<书>/<卷>/<N>.word")
 # 异步拉取。实测该族正文是 `_txt_call({"content":"\x02\x0e..."})` 包装的
 # 码点流, 本模块 decode_data() 可直接解出 (codepoint_stream) —— 但探测
@@ -217,11 +217,15 @@ def parse_codepoint_stream(content, replace_map=None):
     result = []
     pending_marker = False   # 上一个 token 是未被 mapping 消费的前缀标记
     for t in tokens:
-        # 前缀标记后的裸码点 (P2-7: .book 连续码点流支持)
+        # 前缀标记后的裸码点 (P2-7: .book 连续码点流支持; 跳过 UTF-16 孤立代理区避免写出非法 UTF-8)
         if pending_marker and re.fullmatch(r'[0-9a-fA-F]{4}', t):
             pending_marker = False
             try:
-                result.append(chr(int(t, 16)))
+                cp = int(t, 16)
+                if 0xD800 <= cp <= 0xDFFF:
+                    result.append(t)
+                else:
+                    result.append(chr(cp))
             except ValueError:
                 result.append(t)
             continue
@@ -241,7 +245,11 @@ def parse_codepoint_stream(content, replace_map=None):
             # x 前缀码点。旧逻辑要求前导为分隔符才解码, 否则尝试解码并兜底保留;
             # 两条分支行为一致, 这里合并为"解码失败才回退原 token"。
             try:
-                result.append(chr(int(t[1:], 16)))
+                cp = int(t[1:], 16)
+                if 0xD800 <= cp <= 0xDFFF:
+                    result.append(t)
+                else:
+                    result.append(chr(cp))
             except ValueError:
                 result.append(t)
         elif t < ' ':

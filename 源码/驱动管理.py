@@ -175,9 +175,14 @@ def _从安装目录读版本() -> str:
         try:
             if not os.path.isdir(应用):
                 continue
-            for 项 in os.listdir(应用):
-                if 目录名正则.match(项) and os.path.isdir(os.path.join(应用, 项)):
-                    return 项
+            版本项 = [
+                项 for 项 in os.listdir(应用)
+                if 目录名正则.match(项) and os.path.isdir(os.path.join(应用, 项))
+            ]
+            if 版本项:
+                # 多个版本目录并存时 (如旧版尚未清理), 按数值降序取最新安装版本
+                版本项.sort(key=lambda s: tuple(int(x) for x in s.split('.')), reverse=True)
+                return 版本项[0]
         except OSError:
             continue    # 无权限/竞态 → 试下一个根
     return ''
@@ -231,11 +236,11 @@ def 取API数据(下载器=None) -> dict:
         def 下载器(url):
             if requests is None:
                 raise RuntimeError('requests 不可用')
-            s = requests.Session()
-            s.trust_env = True                     # 走系统代理 (用户可能挂代理)
-            r = s.get(url, headers=_UA, timeout=20)
-            r.raise_for_status()
-            return r.text
+            with requests.Session() as s:
+                s.trust_env = True                     # 走系统代理 (用户可能挂代理)
+                r = s.get(url, headers=_UA, timeout=20)
+                r.raise_for_status()
+                return r.text
     last = None
     for url in (_API_URL, _API镜像):
         try:
@@ -252,12 +257,12 @@ def 下载并解压(版本: str, 目录: str, 下载器=None, 解压器=None) ->
         def 下载器(url):
             if requests is None:
                 raise RuntimeError('requests 不可用')
-            s = requests.Session()
-            s.trust_env = True      # 走系统代理 (用户可能挂代理); 连接/读取
-            # 分离超时: 只给一个总超时会出现"连上了但读不动"卡死 10 分钟
-            r = s.get(url, headers=_UA, timeout=(10, 90), stream=True)
-            r.raise_for_status()
-            return r.content
+            with requests.Session() as s:
+                s.trust_env = True      # 走系统代理 (用户可能挂代理); 连接/读取
+                # 分离超时: 只给一个总超时会出现"连上了但读不动"卡死 10 分钟
+                r = s.get(url, headers=_UA, timeout=(10, 90), stream=True)
+                r.raise_for_status()
+                return r.content
     os.makedirs(目录, exist_ok=True)
     目标 = 本地驱动路径(目录)
     last = None
@@ -298,8 +303,17 @@ def _落盘解压(zip字节: bytes, 目标: str, 解压器=None) -> None:
             if not 名:
                 raise RuntimeError(f'zip 内找不到 {_驱动可执行名}')
             数据 = z.read(名)
-        # 链式 resolve().write_bytes(): 目标已校验无 .. 段, 规范化后落盘
-        Path(目标).resolve().write_bytes(数据)
+        # 原子替换写入最终驱动文件, 避免写入中途残留半截 exe
+        落盘临时 = 目标p.with_name(f'{目标p.name}.out.{os.getpid()}')
+        try:
+            落盘临时.write_bytes(数据)
+            os.replace(落盘临时, 目标p)
+        except OSError:
+            try:
+                落盘临时.unlink(missing_ok=True)
+            except OSError:
+                pass    # 刻意静默: 驱动落盘失败后的临时清理异常不掩盖原始错误
+            raise
     finally:
         if 临时.exists():
             临时.unlink()

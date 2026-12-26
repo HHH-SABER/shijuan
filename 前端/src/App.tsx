@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion, MotionConfig } from 'framer-motion'
 import {
   AlertTriangle,
@@ -54,6 +54,7 @@ function applyColorSchemeMeta(choice: ThemeChoice) {
 export const App: React.FC = () => {
   const [token, setToken] = useState<string>(() => getStoredToken())
   const [tokenInput, setTokenInput] = useState('')
+  const [authAttempt, setAuthAttempt] = useState(0)
   const [authError, setAuthError] = useState('')
   const [authed, setAuthed] = useState(false)
 
@@ -75,6 +76,9 @@ export const App: React.FC = () => {
     }
     return 'system'
   })
+  const [osPrefersDark, setOsPrefersDark] = useState<boolean>(() =>
+    typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches,
+  )
   const [motionEnabled, setMotionEnabled] = useState(true)
   const [closeBehavior, setCloseBehavior] = useState<CloseBehaviorChoice>('ask')
   const [closePromptOpen, setClosePromptOpen] = useState(false)
@@ -85,8 +89,10 @@ export const App: React.FC = () => {
   const [tasks, setTasks] = useState<TaskSnapshot[]>([])
   const [sseConnected, setSseConnected] = useState(false)
   const [toast, setToast] = useState<{ msg: string; tone: 'ok' | 'err' } | null>(null)
+  const prevCompletedRef = useRef<number | null>(null)
 
   const t = dictionaries[locale]
+  const renderedDark = theme === 'dark' || (theme === 'system' && osPrefersDark)
 
   const notify = useCallback((msg: string, tone: 'ok' | 'err' = 'ok') => {
     setToast({ msg, tone })
@@ -111,6 +117,26 @@ export const App: React.FC = () => {
     applyColorSchemeMeta(theme)
   }, [theme])
 
+  useEffect(() => {
+    document.documentElement.dataset.motion = motionEnabled ? 'on' : 'off'
+  }, [motionEnabled])
+
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    const onMq = (e: MediaQueryListEvent) => setOsPrefersDark(e.matches)
+    mq.addEventListener?.('change', onMq)
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'shijuan-color-scheme') {
+        setTheme(e.newValue === 'light' || e.newValue === 'dark' ? e.newValue : 'system')
+      }
+    }
+    window.addEventListener('storage', onStorage)
+    return () => {
+      mq.removeEventListener?.('change', onMq)
+      window.removeEventListener('storage', onStorage)
+    }
+  }, [])
+
   const loadInitial = useCallback(async () => {
     if (!token) {
       setAuthed(false)
@@ -122,9 +148,14 @@ export const App: React.FC = () => {
         apiFetch('/api/v1/tasks'),
       ])
       setOverview(ov)
-      setTasks(tk.任务 || [])
+      const list = tk.任务 || []
+      setTasks(list)
+      prevCompletedRef.current = list.filter((x: TaskSnapshot) => x.状态 === 'completed').length
       if (ov?.偏好?.语言 === 'en-US' || ov?.偏好?.语言 === 'zh-CN') {
         setLocale(ov.偏好.语言)
+      }
+      if (ov?.偏好?.主题 === 'system' || ov?.偏好?.主题 === 'light' || ov?.偏好?.主题 === 'dark') {
+        setTheme(ov.偏好.主题)
       }
       if (typeof ov?.偏好?.动效 === 'boolean') {
         setMotionEnabled(ov.偏好.动效)
@@ -137,10 +168,12 @@ export const App: React.FC = () => {
     } catch (err: any) {
       setAuthed(false)
       if (err?.status === 401) {
-        setAuthError(t.common.tokenError)
+        setAuthError(dictionaries[locale].common.tokenError)
+      } else {
+        setAuthError(err?.message || dictionaries[locale].common.connectFailed)
       }
     }
-  }, [token])
+  }, [token, authAttempt, locale])
 
   useEffect(() => {
     loadInitial()
@@ -167,6 +200,15 @@ export const App: React.FC = () => {
     }
     es.addEventListener('tasks_snapshot', handleTasks)
     es.addEventListener('tasks_update', handleTasks)
+    const handleExtDom = (ev: MessageEvent) => {
+      if (closed) return
+      try {
+        window.dispatchEvent(new CustomEvent('shijuan:ext-dom', { detail: JSON.parse(ev.data) }))
+      } catch {
+        window.dispatchEvent(new CustomEvent('shijuan:ext-dom'))
+      }
+    }
+    es.addEventListener('ext_dom_received', handleExtDom)
     const handleCloseReq = () => {
       if (closed) return
       setCloseRemember(false)
@@ -194,7 +236,13 @@ export const App: React.FC = () => {
 
   const completedCount = tasks.filter((x) => x.状态 === 'completed').length
   useEffect(() => {
-    if (!authed || completedCount === 0) return
+    if (!authed) return
+    if (prevCompletedRef.current === null) {
+      prevCompletedRef.current = completedCount
+      return
+    }
+    if (completedCount === prevCompletedRef.current) return
+    prevCompletedRef.current = completedCount
     apiFetch('/api/v1/admin/overview')
       .then((ov) => setOverview(ov))
       .catch(() => {})
@@ -206,6 +254,7 @@ export const App: React.FC = () => {
     if (!next) return
     setStoredToken(next)
     setToken(next)
+    setAuthAttempt((n) => n + 1)
   }
 
   function handleLocaleChange(loc: Locale) {
@@ -221,6 +270,14 @@ export const App: React.FC = () => {
     apiFetch('/api/v1/admin/settings', {
       method: 'PUT',
       body: JSON.stringify({ 偏好: { 主题: th } }),
+    }).catch(() => {})
+  }
+
+  function handleMotionChange(flag: boolean) {
+    setMotionEnabled(flag)
+    apiFetch('/api/v1/admin/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ 偏好: { 动效: flag } }),
     }).catch(() => {})
   }
 
@@ -422,8 +479,9 @@ export const App: React.FC = () => {
                 className="px-2.5 py-1.5 rounded-xl inline-flex items-center justify-center cursor-pointer"
                 style={{ background: 'var(--surface-2)', color: 'var(--fg)' }}
                 title={t.settings.theme}
+                aria-label={t.settings.theme}
               >
-                {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+                {renderedDark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
               </button>
             </div>
           </div>
@@ -456,8 +514,9 @@ export const App: React.FC = () => {
               onClick={handleQuickThemeToggle}
               className="p-1.5 rounded-lg"
               style={{ background: 'var(--surface-2)' }}
+              aria-label={t.settings.theme}
             >
-              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              {renderedDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
           </div>
         </header>
@@ -478,6 +537,7 @@ export const App: React.FC = () => {
                   tasks={tasks}
                   stats={stats}
                   overview={overview}
+                  motionEnabled={motionEnabled}
                   onRefresh={loadInitial}
                   notify={notify}
                 />
@@ -495,7 +555,7 @@ export const App: React.FC = () => {
                   theme={theme}
                   onThemeChange={handleThemeChange}
                   motionEnabled={motionEnabled}
-                  onMotionChange={setMotionEnabled}
+                  onMotionChange={handleMotionChange}
                   closeBehavior={closeBehavior}
                   onCloseBehaviorChange={handleCloseBehaviorChange}
                   overview={overview}
@@ -507,12 +567,12 @@ export const App: React.FC = () => {
           </AnimatePresence>
         </main>
 
-        {/* Mobile Bottom Nav */}
+        {/* Mobile Bottom Nav (includes all 7 pages with horizontal scroll) */}
         <nav
-          className="md:hidden fixed bottom-0 inset-x-0 z-20 glass-panel border-t px-2 py-1.5 flex items-center justify-around overflow-x-auto"
+          className="md:hidden fixed bottom-0 inset-x-0 z-20 glass-panel border-t px-1.5 py-1.5 flex items-center justify-between gap-0.5 overflow-x-auto"
           style={{ borderColor: 'var(--border)' }}
         >
-          {navItems.slice(0, 5).map((item) => {
+          {navItems.map((item) => {
             const Icon = item.icon
             const active = page === item.id
             return (
@@ -520,23 +580,14 @@ export const App: React.FC = () => {
                 key={item.id}
                 type="button"
                 onClick={() => setPage(item.id)}
-                className="flex flex-col items-center gap-0.5 px-2 py-1 rounded-lg text-[10px]"
+                className="flex flex-col items-center gap-0.5 px-2 py-1 rounded-lg text-[10px] shrink-0"
                 style={{ color: active ? 'var(--accent)' : 'var(--muted)' }}
               >
                 <Icon className="w-4 h-4" />
-                <span className="truncate max-w-[56px]">{item.label}</span>
+                <span className="truncate max-w-[54px]">{item.label}</span>
               </button>
             )
           })}
-          <button
-            type="button"
-            onClick={() => setPage('settings')}
-            className="flex flex-col items-center gap-0.5 px-2 py-1 rounded-lg text-[10px]"
-            style={{ color: page === 'settings' ? 'var(--accent)' : 'var(--muted)' }}
-          >
-            <Settings className="w-4 h-4" />
-            <span>{t.nav.settings}</span>
-          </button>
         </nav>
 
         {/* Window Close Confirmation Modal (Hide to Tray vs Exit) */}
@@ -544,6 +595,8 @@ export const App: React.FC = () => {
           open={closePromptOpen}
           onClose={() => !closeBusy && setClosePromptOpen(false)}
           title={t.closeDialog.title}
+          closeLabel={t.common.close}
+          preventClose={closeBusy}
         >
           <div className="space-y-4 text-xs">
             <p className="leading-relaxed" style={{ color: 'var(--fg)' }}>

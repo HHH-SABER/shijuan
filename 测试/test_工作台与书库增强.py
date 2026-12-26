@@ -245,6 +245,8 @@ class Test工作台与书库增强(unittest.TestCase):
 
     def test_现代前端构建产物包含工作台目录选择与书库排序分组能力(self):
         assets_dir = _ROOT / '源码' / '远控' / 'web_dist' / 'assets'
+        if not assets_dir.is_dir():
+            self.skipTest('未构建现代前端产物 源码/远控/web_dist/assets')
         js_files = list(assets_dir.glob('*.js'))
         self.assertTrue(js_files, 'web_dist/assets 缺少编译后的 JS 文件')
         bundle = '\n'.join(p.read_text(encoding='utf-8', errors='ignore') for p in js_files)

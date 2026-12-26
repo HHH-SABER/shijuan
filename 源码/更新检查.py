@@ -119,8 +119,9 @@ def 取当前版本() -> str:
 
 
 def _版本元组(标签: str) -> tuple:
-    """'v2.5.40' / '2.5.40-beta' → (2, 5, 40); 无数字 → ()。"""
-    数字 = re.findall(r'\d+', 标签 or '')
+    """'v2.5.40' / '2.5.40-beta.1' → (2, 5, 40); 去除预发布/构建后缀; 无数字 → ()。"""
+    核心 = re.split(r'[-+]', (标签 or '').strip(), maxsplit=1)[0]
+    数字 = re.findall(r'\d+', 核心)
     return tuple(int(x) for x in 数字[:4]) if 数字 else ()
 
 

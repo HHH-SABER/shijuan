@@ -138,7 +138,7 @@ def 状态块(数据: dict) -> str:
 
 
 def 是否干净(数据: dict) -> bool:
-    return (数据['领先'] == 0 and not 数据['未推送提交']
+    return (数据['领先'] == 0 and 数据['落后'] == 0 and not 数据['未推送提交']
             and not 数据['工作区在途'] and 数据['未发布版本数'] == 0
             and (数据.get('门禁') or {}).get('通过'))
 

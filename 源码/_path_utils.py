@@ -11,7 +11,7 @@
 
 开发模式（python 源码/*.py）：
   - RESOURCE_DIR = 源码/ 目录
-  - BASE_DIR     = 项目根（源码/ 的上级，即 k:\程序文件\拾卷）
+  - BASE_DIR     = 项目根（源码/ 的上级，即 `<REPO_ROOT>`）
 """
 import os
 import sys
@@ -92,7 +92,9 @@ def _目录可写(path: str) -> bool:
     """探测目录是否实际可写 (用于判断 EXE 是否落于 Program Files 等只读目录)。"""
     if not path or not os.path.isdir(path):
         return False
-    probe = os.path.join(path, f".shijuan_write_probe_{os.getpid()}")
+    probe = os.path.join(
+        path, f".shijuan_write_probe_{os.getpid()}_{_threading.get_ident()}"
+    )
     try:
         with open(probe, "wb") as f:
             f.write(b"1")

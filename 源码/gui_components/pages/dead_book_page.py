@@ -184,12 +184,16 @@ class DeadBookPage:
                          expand=True),
         ], expand=True, spacing=10)
 
+    def _构建状态按钮(self):
+        return [
+            self._胶囊(s, self._状态筛选 == s,
+                       lambda e, v=s: self._切筛选(v, self._类型筛选))
+            for s in (_筛选全部, '待确认', '已忽略', '已删除')
+        ]
+
     def _筛选栏(self):
         """状态分段 + 类型下拉。分段用 SegmentedButton 风格的胶囊行(自绘可控)。"""
-        状态按钮 = []
-        for s in (_筛选全部, '待确认', '已忽略', '已删除'):
-            状态按钮.append(self._胶囊(s, self._状态筛选 == s,
-                                       lambda e, v=s: self._切筛选(v, self._类型筛选)))
+        self._状态按钮行 = ft.Row(self._构建状态按钮(), spacing=6)
         # flet 0.86: Dropdown 用 on_select(无 on_change), 同 history_page 约定
         self._类型下拉 = ft.Dropdown(
             value=_筛选全部,
@@ -199,7 +203,7 @@ class DeadBookPage:
             text_style=ft.TextStyle(size=SIZE_SMALL, font_family=FONT_STACK),
             on_select=self._类型变更)
         return ft.Row([
-            ft.Row(状态按钮, spacing=6),
+            self._状态按钮行,
             ft.Container(expand=True),
             self._类型下拉,
         ], spacing=10)
@@ -227,6 +231,12 @@ class DeadBookPage:
         self._状态筛选 = 状态
         if 类型 is not None:
             self._类型筛选 = 类型
+        if getattr(self, '_状态按钮行', None) is not None:
+            self._状态按钮行.controls = self._构建状态按钮()
+            try:
+                self._状态按钮行.update()
+            except Exception as _e:
+                _dbg("死书清单页", f'刷新状态胶囊失败: {type(_e).__name__}: {_e}')
         self._同步类型下拉()      # 类型集合可能随状态筛选变化
         self._上次签名 = None        # 强制重建
         self.refresh()
@@ -546,8 +556,11 @@ class DeadBookPage:
             _dbg("死书清单页", f'补址弹窗导入失败: {type(_e).__name__}: {_e}')
             self._提示(f"❌ 无法打开补址弹窗: {type(_e).__name__}")
             return
-        场景 = (补址弹窗.场景_网站失效 if (记录 or {}).get('网站失效')
-                else 补址弹窗.场景_其他)
+        if hasattr(补址弹窗, '选场景'):
+            场景 = 补址弹窗.选场景(记录 or {})
+        else:
+            场景 = (补址弹窗.场景_网站失效 if (记录 or {}).get('网站失效')
+                    else 补址弹窗.场景_其他)
         动作 = 补址弹窗.补址动作(
             添加并重抓=lambda _新址: self._重新检测(键, 网址, 书名),
             重新检测=lambda: self._重新检测(键, 网址, 书名),

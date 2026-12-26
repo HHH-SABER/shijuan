@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from 'react'
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 
 export interface ActionMenuItem {
   id: string
@@ -22,7 +22,7 @@ export interface FloatingContextMenuProps {
 /**
  * Native Popover top-layer context / action menu (Modern Web Guidance: context-menu).
  * - Uses native `popover="auto"` when supported for top-layer promotion, Escape & light-dismiss.
- * - Clamps coordinates inside the viewport so menus never overflow screen edges.
+ * - Clamps coordinates inside the viewport synchronously before paint to prevent visual flicker.
  * - Supports keyboard ArrowUp / ArrowDown / Home / End navigation and returns cleanly on close.
  */
 export const FloatingContextMenu: React.FC<FloatingContextMenuProps> = ({
@@ -35,13 +35,16 @@ export const FloatingContextMenu: React.FC<FloatingContextMenuProps> = ({
 }) => {
   const menuId = useId()
   const ref = useRef<HTMLDivElement | null>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
   const [pos, setPos] = useState<{ left: number; top: number }>({ left: x, top: y })
   const supportsPopover =
     typeof HTMLElement !== 'undefined' && Object.prototype.hasOwnProperty.call(HTMLElement.prototype, 'popover')
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = ref.current
     if (!el) return
+    let rafId = 0
 
     if (open) {
       if (supportsPopover) {
@@ -53,7 +56,6 @@ export const FloatingContextMenu: React.FC<FloatingContextMenuProps> = ({
           // ignore if already open
         }
       }
-      // Measure & clamp within viewport after open
       const rect = el.getBoundingClientRect()
       const vw = window.innerWidth
       const vh = window.innerHeight
@@ -64,8 +66,7 @@ export const FloatingContextMenu: React.FC<FloatingContextMenuProps> = ({
       const clampedTop = Math.max(margin, Math.min(y, vh - height - margin))
       setPos({ left: clampedLeft, top: clampedTop })
 
-      // Move focus to first enabled item for keyboard reachability
-      requestAnimationFrame(() => {
+      rafId = requestAnimationFrame(() => {
         const firstBtn = el.querySelector<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)')
         firstBtn?.focus()
       })
@@ -78,6 +79,9 @@ export const FloatingContextMenu: React.FC<FloatingContextMenuProps> = ({
         // ignore
       }
     }
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId)
+    }
   }, [open, x, y, items.length, supportsPopover])
 
   useEffect(() => {
@@ -86,23 +90,23 @@ export const FloatingContextMenu: React.FC<FloatingContextMenuProps> = ({
     const handleToggle = (ev: Event) => {
       const te = ev as ToggleEvent
       if (te.newState === 'closed') {
-        onClose()
+        onCloseRef.current()
       }
     }
     el.addEventListener('toggle', handleToggle)
     return () => el.removeEventListener('toggle', handleToggle)
-  }, [onClose, supportsPopover])
+  }, [supportsPopover])
 
   // Fallback light-dismiss & Escape for browsers without native Popover API
   useEffect(() => {
     if (!open || supportsPopover) return
     const handlePointerDown = (ev: PointerEvent) => {
       if (ref.current && !ref.current.contains(ev.target as Node)) {
-        onClose()
+        onCloseRef.current()
       }
     }
     const handleKey = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') onClose()
+      if (ev.key === 'Escape') onCloseRef.current()
     }
     window.addEventListener('pointerdown', handlePointerDown)
     window.addEventListener('keydown', handleKey)
@@ -110,7 +114,7 @@ export const FloatingContextMenu: React.FC<FloatingContextMenuProps> = ({
       window.removeEventListener('pointerdown', handlePointerDown)
       window.removeEventListener('keydown', handleKey)
     }
-  }, [open, onClose, supportsPopover])
+  }, [open, supportsPopover])
 
   function handleMenuKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
     const buttons = Array.from(

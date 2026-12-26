@@ -260,9 +260,7 @@ class TaskLogRedirector:
             self.正则兜底数 += 1
             self.正则兜底字段.update(
                 n for n, a, b in zip(self._指纹字段, _前, _后) if a != b)
-        # 保留最近500条日志 (原地截断, 避免每行都重建列表)
-        if len(self.task.logs) > 500:
-            del self.task.logs[:-500]
+        # TaskLogBuffer.append() 已在内部持锁自动裁剪至 500 条，无需锁外 del 截断
 
     def 镜像回调(self, level, source, message):
         """日志镜像回调入口 (该线程已注册): 只进任务日志, **不再落盘**。"""
@@ -1077,11 +1075,15 @@ class TaskManager:
             return                      # stopped 及未来状态: 不通知不响铃
         if _原先状态 == status:
             return                      # 幂等: 重复置同终态不重复打扰
+        self._发终态通知与音效(task, status)
+
+    def _发终态通知与音效(self, task: TaskInfo, status: str) -> None:
+        """将终态通知入队并按用户偏好播放提示音 (供 _set_terminal 与完成事件收尾共用)。"""
+        if status not in ('completed', 'failed', 'dead_pending'):
+            return
         书名 = (task.title or '').strip() or '未知书名'
         if status == "completed":
             项 = {'书名': 书名, '状态': 'success', '原因': ''}
-            # 自动去重 (2026-10-10): 成功通知附去重动作 —— 下载完就已去重,
-            # 用户需要知道"刚下载的副本被隔离了 / 有疑似待确认"。
             _清理数 = int(getattr(task.metrics, 'auto_dedup_cleaned', 0) or 0)
             _待确数 = int(getattr(task.metrics, 'auto_dedup_pending', 0) or 0)
             if _清理数:
@@ -1090,7 +1092,6 @@ class TaskManager:
                 项['去重待确认'] = _待确数
             self._入队通知(项)
         else:
-            # failed / dead_pending: 失败原因优先 task.error, 死书用判定原因
             原因 = ''
             if isinstance(task.dead, dict):
                 原因 = f"{task.dead.get('类型', '')}: {task.dead.get('原因', '')}"
@@ -1277,15 +1278,16 @@ class TaskManager:
             # 如果状态还是running且没有标记completed，标记为completed
             if self._is_task_thread_owner(task) and task.status == "running":
                 self._set_terminal(task, "completed")
-            # ⚠️ 2026-10-06 修复(真 bug / 同类于"代码存在但不可达"):
-            # 下面这段"成功收尾"原先挂在上面那个 `status == "running"` 分支**内部**,
-            # 但抓取过程中的"完成"事件通路(_应用完成终态, 见本文件 :367)与正则通路(:226)
-            # **早就把 status 置成 'completed' 了** → 收尾永远不执行。
-            # 实测证据: ①历史日志里从未出现过 `已移除死书记录`;
-            #          ②三条 10-03 的死书清单记录, 在对应任务早已 completed 的情况下仍在清单里
-            #            (用户 2026-10-06 报告"这本书在死书清单上, 为什么还能爬/还在清单里")。
-            # 现按**最终状态**判定(_该收尾成功), 与"谁先置的状态"无关。
+                task._终态已通知 = True
+            # 若完成事件通道已提前把状态置为 completed，补发一次终态通知与提示音
             if self._该收尾成功(task):
+                if not getattr(task, '_终态已通知', False):
+                    task._终态已通知 = True
+                    try:
+                        self._发终态通知与音效(task, 'completed')
+                    except Exception as _en:
+                        if app_log is not None:
+                            app_log.debug('任务管理', f'补发终态通知失败: {type(_en).__name__}: {_en}')
                 self._收尾成功(task, url)
         except Exception as e:
             self._任务异常收尾(task, e)
@@ -1465,8 +1467,10 @@ class TaskManager:
                 from _path_utils import resolve_output_dir
                 out_dir = resolve_output_dir(task.output_dir)
                 fp = os.path.abspath(task.output_file)
-                if os.path.isfile(fp) and os.path.abspath(out_dir) == \
-                        os.path.dirname(fp) and fp.lower().endswith('.txt'):
+                if (os.path.isfile(fp)
+                        and os.path.normcase(os.path.abspath(out_dir))
+                        == os.path.normcase(os.path.dirname(fp))
+                        and fp.lower().endswith('.txt')):
                     os.remove(fp)
                     if app_log is not None:
                         app_log.info(f"任务{task_id}", f"已删除源文件: {fp}")
@@ -1515,9 +1519,11 @@ class TaskManager:
             task = self.tasks.get(task_id)
             if not task:
                 return False
-            if task.status == "running" or (task.thread is not None and task.thread.is_alive()):
+            if (task.status in ("running", "pending")
+                    or (task.thread is not None and task.thread.is_alive())):
                 return False
             task._恢复项 = False
+            task._终态已通知 = False
             # L1 修复: 重置/登记线程的整段移入锁内 (旧实现检查与重置分离,
             # 并发的 delete_task/stop_task 可插入造成僵尸线程)
             task.progress_current = 0

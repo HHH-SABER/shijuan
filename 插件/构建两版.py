@@ -8,8 +8,8 @@
 产物:
   插件/dist/chrome/    (可"加载已解压"的目录)
   插件/dist/edge/
-  插件/dist/拾卷插件_chrome_v1.0.0.zip
-  插件/dist/拾卷插件_edge_v1.0.0.zip
+  插件/dist/拾卷插件_chrome_v1.1.0.zip
+  插件/dist/拾卷插件_edge_v1.1.0.zip
 
 用法: python 插件/构建两版.py
 """

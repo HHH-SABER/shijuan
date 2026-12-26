@@ -77,6 +77,8 @@ jobs:
           # 把编译成功的 best-effort 步骤打成硬失败中止发布 (v2.4.18 首发即命中),
           # 与 test.yml 的 PYTHONUTF8 同款修复
           PYTHONUTF8: '1'
+          # PyO3 0.22 在 Python 3.14 上必须开启 abi3 前向兼容, 否则构建直接报错
+          PYO3_USE_ABI3_FORWARD_COMPATIBILITY: '1'
         run: |
           .venv/Scripts/python.exe -m pip install maturin
           # 路径修正: 该命令从 rust_core_poc/pyo3_ext 出发, ../.venv 会解析到
@@ -113,10 +115,10 @@ jobs:
           # 步骤 / test.yml 的 PYTHONUTF8 同款修复 —— 2026-10-01 补)
           PYTHONUTF8: '1'
         run: |
-          .venv\Scripts\python.exe 脚本\build_exe.py --version=${{ steps.ver.outputs.VER }}
+          .venv\Scripts\python.exe 脚本\build_exe.py --ui modern --version=${{ steps.ver.outputs.VER }} --no-sync-docs
           if ($LASTEXITCODE -ne 0) {
-            Write-Host "===== build_log.txt (末尾 60 行) ====="
-            Get-Content build_log.txt -Tail 60 -ErrorAction SilentlyContinue
+            Write-Host "===== _agent/build_log.txt (末尾 60 行) ====="
+            Get-Content _agent\build_log.txt -Tail 60 -ErrorAction SilentlyContinue
             exit $LASTEXITCODE
           }
           Get-ChildItem dist
@@ -145,18 +147,23 @@ jobs:
           PYTHONUTF8: '1'
         run: |
           $ver = "${{ steps.ver.outputs.VER }}"
-          # 1) 构建 PyInstaller --mode onedir 产物供两种安装包共用
-          .venv\Scripts\python.exe 脚本\build_exe.py --mode onedir --version=$ver --skip-smoke
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 1) 构建 PyInstaller --mode onedir --ui modern 产物供两种公开安装包共用
+          .venv\Scripts\python.exe 脚本\build_exe.py --mode onedir --ui modern --version=$ver --no-sync-docs --skip-smoke
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "===== _agent/build_log.txt (末尾 60 行) ====="
+            Get-Content _agent\build_log.txt -Tail 60 -ErrorAction SilentlyContinue
+            exit $LASTEXITCODE
+          }
           # 2) 安装 WiX Toolset v5 CLI (windows-latest 已自带 Inno Setup 6)
           dotnet tool install --global wix --version 5.* 2>&1 | Out-Host
           $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
-          # 3) 编译 Inno Setup 双语安装包 + WiX MSI 安装包并生成 SHA256
-          .venv\Scripts\python.exe 脚本\build_installer.py --target all --version $ver --source-dir "dist\拾卷" --output-dir "release_artifacts"
+          # 3) 编译公开版 Inno Setup 双语安装包 + WiX MSI 安装包并生成 SHA256
+          .venv\Scripts\python.exe 脚本\build_installer.py --target all --edition public --version $ver --source-dir "dist\拾卷" --output-dir "release_artifacts"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem release_artifacts
 
       - name: Publish Release
+        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: |

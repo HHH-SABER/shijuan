@@ -408,6 +408,8 @@ class LogTab:
         try:
             self._level = 'all'
             self._keyword = ''
+            if hasattr(self, '_source'):
+                self._source = '__all__'
             for 控件, 值 in ((self.source_dd, '__all__'), (self.level_dd, 'all'),
                             (self.keyword_field, '')):
                 if 控件 is not None:

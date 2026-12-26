@@ -10,13 +10,11 @@
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.14-blue.svg)](https://www.python.org/)
 
-多站点拾卷，支持 Flet 桌面 GUI 和 Windows EXE 打包。
-自动识别反爬机制（验证码 / 频率限制 / UA 校验 / JS 质询等），
-多引擎自动降级（requests → cloudscraper → curl_cffi），
-内容语义质检过滤无意义数据，按 URL 维度记录爬取历史并支持增量爬取。
+多站点拾卷，支持**现代桌面界面（React/Tailwind + 原生 WebView2 / 独立窗口 + 系统托盘）**、经典 Flet GUI、CLI 与多形态 Windows 分发（便携单文件 EXE / Inno Setup 双语安装版 / WiX MSI 安装包）。
+内置语种自适应中英文正文抽取与书级跨章去噪、反爬机制自动识别、多引擎自动降级（requests → cloudscraper → curl_cffi）、五维内容语义质检、结构化 v2 质检报告与按 URL 维度的增量抓取。
 
 > **快速上手**：直接下载 [Releases](https://github.com/HHH-SABER/shijuan/releases/latest)
-> 里的 `novel-crawler-*.exe`（免安装，含运行时）；源码运行见下方
+> 里的 Inno Setup 双语安装包（`shijuan-v*-x64-setup.exe`，推荐）、WiX MSI 安装包（`shijuan-v*-x64.msi`）或便携单文件版（`novel-crawler-v*.exe`）；源码运行见下方
 > [快速开始](#快速开始)。手机远控见 [手机远控](#手机远控)。
 > chromedriver **无需手动下载** —— 程序自动检测 Chrome 版本并匹配（见 `源码/驱动管理.py`）。
 
@@ -65,38 +63,40 @@
 │       │   ├── site_manage_page.py    # 站点管理页 (健康度/启停/测试连接)
 │       │   └── history_data.py        # 历史数据源封装
 │       └── crawl_tab.py 等      # 旧版页签 (GUI v2 遗留, 已废弃保留)
+├── 前端/                        # 现代 React 19 + TypeScript + Tailwind v4 双语前端 (编译至 源码/远控/web_dist)
+├── 插件/                        # 浏览器伴侣扩展源码 (Cookie 与已渲染 DOM 中继, Chrome/Edge MV3)
 ├── 站点适配/                    # 外部站点适配器插件目录 (免重新打包扩展新站; 公开侧仅 _模板.py)
 ├── 站点适配_本地/               # 真实站点适配器与站点表 (不入库; 公开仓库不含)
 ├── 测试样本_本地/               # 站点适配测试样本 (真实快照, 不入库; 公开仓库不含)
 ├── 脚本/                        # 构建与工具脚本目录
-│   ├── build_exe.py             # EXE 打包脚本 (自动版本号 + CHANGELOG 同步)
+│   ├── build_exe.py             # EXE 打包脚本 (--mode onedir|onefile --ui modern|flet)
+│   ├── build_installer.py       # 双版安装包构建驱动 (--edition public|local|both, Inno Setup / WiX MSI)
+│   ├── installer/               # Inno Setup (shijuan.iss) 与 WiX v5 (shijuan.wxs) 定义
 │   ├── 打包EXE.bat              # 打包启动脚本 (双击运行)
-│   ├── 图标.ico                 # 应用图标
+│   ├── 图标.ico                 # 现代应用图标 (16~256px)
 │   ├── 版本.json                # 版本状态持久化
-│   ├── ensure_flet_cache.py     # Flet 客户端缓存预下载
-│   ├── check_undefined_refs.py  # 未定义引用检查
-│   └── _test_*.py               # 单元测试脚本
+│   ├── check_undefined_refs.py  # 未定义引用静态检查
+│   └── 红线扫描.py              # 隐私与站点脱钩红线门禁
 ├── 配置/                        # 配置文件目录
 │   └── captcha_config.json      # 验证码模块配置 (策略开关、API密钥等)
 ├── 文档/                        # 项目文档目录
 │   ├── SITE_ADAPTER.md          # 站点适配器开发指南
 │   ├── 远控使用教程.md          # 手机远控: 安装/操作/FAQ/故障排除
-│   ├── 日志使用说明.txt         # 日志位置/格式/级别说明
-│   ├── 优化检查报告.md          # 代码优化与测试报告
+│   ├── 目录说明.md              # 仓库与工作区目录清单
 │   ├── 验证码模块使用说明.md    # 验证码功能使用说明
 │   ├── 审查报告汇总.md          # 历次审查报告单一归档
 │   ├── 实施计划.md              # 方案设计与调研归档
 │   └── 修改记录.md              # 落地修改登记台账
 ├── 数据/                        # 运行时数据目录 (站点历史/爬取历史 JSON)
 ├── 抓取结果/                    # 抓取结果输出目录 (运行时生成, 不入库)
-├── 日志/                        # 运行时日志目录 (按日期, 保留30天, 不入库)
 ├── .gitignore                   # Git 忽略规则
 ├── LICENSE                      # 开源许可证
 ├── README.md                    # 项目说明文档
 ├── requirements.txt             # Python 依赖清单
-├── 拾卷.spec                # PyInstaller 打包配置
+├── 启动现代界面.bat              # 现代桌面端启动脚本 (推荐, WebView2 / 独立窗口 + 托盘)
 ├── 启动爬虫.bat                  # CLI 命令行启动脚本
-└── 启动GUI.bat                  # GUI 图形界面启动脚本
+├── 启动GUI.bat                  # 经典 Flet 图形界面启动脚本
+└── 启动远控.bat                  # 独立远控服务启动脚本
 ```
 
 > 说明：`源码/`、`gui_components/`、`pages/` 为 Python 模块/包名，
@@ -126,7 +126,12 @@ pip install -r requirements.txt
 
 ### 运行
 
-**GUI 模式**（推荐）：
+**现代桌面端**（推荐，双语 + 系统托盘 + 输出目录选择 + 书库排序分组）：
+```
+双击 启动现代界面.bat
+```
+
+**经典 Flet GUI 模式**：
 ```
 双击 启动GUI.bat
 ```
@@ -149,14 +154,18 @@ pip install -r requirements.txt
 启动爬虫.bat <URL> --epub
 ```
 
-### 打包 EXE
+### 打包 EXE 与双版 Windows 安装包
 
-```
-双击 脚本\打包EXE.bat
-```
+```bash
+# 1. 构建现代桌面版 onedir 目录 (供安装包复用)
+.runtime\python314\python.exe 脚本\build_exe.py --mode onedir --ui modern --no-bump --no-sync-docs
 
-每次打包自动递增版本号（`--bump=patch/minor/major`）并同步 CHANGELOG.md，
-产物输出到 `dist\拾卷.exe`。
+# 2. 生成 Inno Setup + WiX MSI 安装包
+#    --edition public : 公开干净版 (不含 站点适配_本地 与 网站清单.txt，用于 GitHub Release)
+#    --edition local  : 本机全功能版 (-local-setup.exe / -local.msi，含 站点适配_本地，仅自用勿外传)
+#    --edition both   : 一次同时生成两版
+.runtime\python314\python.exe 脚本\build_installer.py --target all --edition public
+```
 
 ## 站点适配（脱钩说明）
 
@@ -252,20 +261,23 @@ pip install -r requirements.txt
 
 ```bash
 # 开发期门禁 (提交前必跑, CI 同款)
-.runtime\python314\python.exe -m unittest discover -s 测试          # 1156 例
+.runtime\python314\python.exe -m unittest discover -s 测试          # 全量离线回归 (2000+ 例)
+.runtime\python314\python.exe 测试\回归测试_修复验证.py             # 手写回归脚本
 .runtime\python314\python.exe 脚本\check_undefined_refs.py          # 静态引用检查
-.runtime\python314\python.exe 脚本\红线扫描.py --ci                  # 红线 (CI 模式)
+.runtime\python314\python.exe 脚本\检查阶段覆盖.py --严格           # 站点策略阶段覆盖校验
+.runtime\python314\python.exe 脚本\红线扫描.py --ci                 # 红线 (CI 模式)
 
-# 发版前全量 (最严: 加本地站点词库 + 扫发布产物)
-.runtime\python314\python.exe 脚本\红线扫描.py --全量
+# 前端构建 (改动 前端/ 后必跑)
+cd 前端 && npm ci && npm run build
 
-# 打包 + 冒烟 (版本号自动 +1)
-.runtime\python314\python.exe 脚本\build_exe.py
+# 发版前全量红线 (最严: 加本地站点词库)
+.runtime\python314\python.exe 脚本\红线扫描.py
 
-# 组装发布包 (公开包; zip 一并产出)
-.runtime\python314\python.exe 脚本\组装发布.py --zip
+# 构建现代桌面 onedir + 公开版安装包 (Inno Setup + WiX MSI)
+.runtime\python314\python.exe 脚本\build_exe.py --mode onedir --ui modern --no-bump --no-sync-docs
+.runtime\python314\python.exe 脚本\build_installer.py --target all --edition public
 
-# 发布: 打 tag 推送即触发 CI (构建 EXE → GitHub Release)
+# 发布: 打 tag 推送即触发 CI (自动构建现代前端 + 便携 EXE + 公开版 Inno/MSI + GitHub Release)
 git tag -a vX.Y.Z -m "…" && git push origin vX.Y.Z
 ```
 
@@ -283,9 +295,8 @@ git tag -a vX.Y.Z -m "…" && git push origin vX.Y.Z
 
 ### 发版流程（一次通过的顺序）
 
-1. 门禁三件套全绿（单测 / 静态 / 红线 --ci）；
-2. `红线扫描.py --全量`（含本地词库 + 发布产物）；
-3. `build_exe.py`（自动 +1 版本 + 冒烟强验证）；
-4. EXE 功能实测（真机抓一本，确认无回归）；
-5. `组装发布.py --zip` + **独立**红线扫描产物；
-6. 打 tag 推送 → CI 构建 → 验证 Release 附件与 latest 标记。
+1. 前端构建通过（`cd 前端 && npm run build`）且门禁五件套全绿（单测 / 手写回归 / 静态 / 阶段覆盖 / 红线）；
+2. `build_exe.py --mode onedir --ui modern` + 冻结态实机冒烟；
+3. `build_installer.py --target all --edition public` 生成公开版 Inno/MSI（本机自用可加 `--edition both` 同时产出 `-local` 版）；
+4. 独立红线扫描确认公开仓库与公开产物 0 命中；
+5. 打 tag 推送 → CI 自动构建并发布 GitHub Release。

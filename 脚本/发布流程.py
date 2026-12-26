@@ -94,18 +94,20 @@ def 门禁():
 
 
 def _挪开旧产物():
-    """把 dist/ 下的旧 EXE 改名让位。
+    """把 dist/ 下的旧 EXE 改名挪到 _agent/_old_dist_bak 让位。
 
-    必要性: PyInstaller 覆写既有 exe 前会先删除目标, 该删除在沙箱里会被判为
-    批量删除而拦截 (实测报 SAFE_DELETE_BULK_CONFIRM_REQUIRED), 导致打包失败;
-    构建脚本自己的 dist/ 清理同样会被拦。
-    用"改名"而非删除: 既绕开拦截, 又可在打包失败时原样还回去。
+    挪出 dist/ 避免被 build_exe.py 清理 dist/ 时连带删掉, 打包失败时可原样还原。
     返回 [(备份路径, 原路径)] 供成功/失败后处置。
     """
     备份 = []
-    for exe in sorted((根目录 / 'dist').glob('*.exe')):
-        备 = exe.with_name(exe.name + '.bak')
+    备份目录 = 根目录 / '_agent' / '_old_dist_bak'
+    dist_dir = 根目录 / 'dist'
+    if not dist_dir.is_dir():
+        return 备份
+    for exe in sorted(dist_dir.glob('*.exe')):
         try:
+            备份目录.mkdir(parents=True, exist_ok=True)
+            备 = 备份目录 / f'{exe.name}.bak'
             if 备.exists():
                 备.unlink()
             exe.rename(备)
@@ -174,16 +176,27 @@ def 打包(参数):
 
 
 def 提交推送(参数):
-    标题('⑥ 提交')
-    ok, out = 跑(['git', 'add', '-A'])
-    if not ok:
-        print(f'❌ git add 失败: {尾部(out, 6)}')
+    标题('⑥ 推送前红线自查 & 显式点名提交')
+    ok_rl, out_rl = 跑([PY, '脚本/红线扫描.py'])
+    print(尾部(out_rl, 12))
+    if not ok_rl:
+        print('\n❌ 红线扫描未通过, 已中止提交与推送。')
         return False
-    ok, out = 跑(['git', 'commit', '-m', 参数.message])
-    print(尾部(out, 12))
-    if not ok and 'nothing to commit' not in out:
-        print('\n❌ 步骤⑥失败: 提交失败, 已中止 (不推送未提交的改动)。')
-        return False
+
+    # 遵守 AGENTS.md 提交纪律: 严禁 git add -A, 只提交显式点名的发版元数据或已手动暂存文件
+    for 路径 in ('脚本/版本.json', 'CHANGELOG.md'):
+        if (根目录 / 路径).is_file():
+            跑(['git', 'add', '--', 路径])
+    ok_st, out_st = 跑(['git', 'diff', '--cached', '--name-only'])
+    已暂存 = [x.strip() for x in out_st.splitlines() if x.strip()]
+    if not 已暂存:
+        print('ℹ️ 暂存区无新改动 (如需连同代码一起提交, 请先显式 git add 指定文件)')
+    else:
+        ok, out = 跑(['git', 'commit', '-m', 参数.message])
+        print(尾部(out, 12))
+        if not ok and 'nothing to commit' not in out:
+            print('\n❌ 步骤⑥失败: 提交失败, 已中止 (不推送未提交的改动)。')
+            return False
     print('✅ 步骤⑥通过')
 
     标题('⑦ 推送')

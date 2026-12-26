@@ -72,10 +72,12 @@ def _读取当前版本号() -> str:
 def 选可用端口(host: str = "127.0.0.1", preferred_port: int = 8760) -> int:
     """优先探测首选端口是否空闲, 被占用时自动分配本机空闲临时端口。"""
     bind_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
     for candidate in (int(preferred_port), 0):
         try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            with socket.socket(family, socket.SOCK_STREAM) as sock:
+                if sys.platform != "win32":
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 sock.bind((bind_host, candidate))
                 return int(sock.getsockname()[1])
         except OSError as _e:
@@ -254,42 +256,37 @@ class DesktopApi:
             return {"ok": False, "error": str(_e)}
 
     def hide_to_tray(self) -> Dict[str, Any]:
-        """先确保托盘图标启动成功，再隐藏主窗口（防托盘不可用时窗口失踪）。"""
+        """先确保托盘图标启动成功，再隐藏主窗口（防托盘不可用时窗口失踪或重复建图标）。"""
         win = self._window
         if win is None:
             return {"ok": False, "error": "窗口未绑定"}
         with self._tray_lock:
-            need_start = self._tray_icon is None
-        if need_start:
-            try:
-                from gui_components.tray import 启动托盘
-                icon_file = self._icon_path or _定位应用图标() or ""
-                tray_obj = 启动托盘(
-                    icon_file,
-                    显示=self.show_window,
-                    退出=self.exit_app,
-                )
-                with self._tray_lock:
-                    self._tray_icon = tray_obj
-                _记录日志("[托盘] 已隐藏到系统托盘（双击托盘图标可恢复主窗口）")
-            except Exception as _e:
-                _dbg("桌面壳", f"系统托盘启动失败，保持窗口可见: {type(_e).__name__}: {_e}")
-                return {"ok": False, "error": f"系统托盘不可用: {_e}"}
+            if self._tray_icon is None:
+                try:
+                    from gui_components.tray import 启动托盘
+                    icon_file = self._icon_path or _定位应用图标() or ""
+                    self._tray_icon = 启动托盘(
+                        icon_file,
+                        显示=self.show_window,
+                        退出=self.exit_app,
+                    )
+                    _记录日志("[托盘] 已隐藏到系统托盘（双击托盘图标可恢复主窗口）")
+                except Exception as _e:
+                    _dbg("桌面壳", f"系统托盘启动失败，保持窗口可见: {type(_e).__name__}: {_e}")
+                    return {"ok": False, "error": f"系统托盘不可用: {_e}"}
+            icon = self._tray_icon
         try:
             if hasattr(win, "hide"):
                 win.hide()
         except Exception as _e:
             _dbg("桌面壳", f"隐藏主窗口失败: {type(_e).__name__}: {_e}")
             return {"ok": False, "error": str(_e)}
-        if not self._tray_notified:
+        if not self._tray_notified and icon is not None:
             self._tray_notified = True
-            with self._tray_lock:
-                icon = self._tray_icon
-            if icon is not None:
-                try:
-                    icon.notify("已隐藏到系统托盘，双击托盘图标恢复主窗口", "拾卷")
-                except Exception as _e:
-                    _dbg("桌面壳", f"发送托盘气泡提示失败(忽略): {type(_e).__name__}: {_e}")
+            try:
+                icon.notify("已隐藏到系统托盘，双击托盘图标恢复主窗口", "拾卷")
+            except Exception as _e:
+                _dbg("桌面壳", f"发送托盘气泡提示失败(忽略): {type(_e).__name__}: {_e}")
         return {"ok": True, "action": "tray"}
 
     def exit_app(self) -> Dict[str, Any]:
@@ -372,6 +369,7 @@ class DesktopApi:
                 return ""
             except Exception as _e:
                 _dbg("桌面壳", f"pywebview 目录选择器失败, 尝试 tkinter 回退: {type(_e).__name__}: {_e}")
+        root = None
         try:
             import tkinter as tk
             from tkinter import filedialog
@@ -379,26 +377,35 @@ class DesktopApi:
             root.withdraw()
             root.attributes("-topmost", True)
             chosen = filedialog.askdirectory(initialdir=start_dir)
-            root.destroy()
             return str(chosen or "")
         except Exception as _e:
             _dbg("桌面壳", f"tkinter 目录选择器不可用: {type(_e).__name__}: {_e}")
             return ""
+        finally:
+            if root is not None:
+                try:
+                    root.destroy()
+                except Exception:
+                    pass    # 刻意静默: 隐藏 Tk 窗口已销毁或退出异常不影响目录选择返回
 
     def open_in_explorer(self, target_path: str = "") -> Dict[str, Any]:
-        """在系统文件管理器中打开本地已有目录或定位已有文件 (禁止执行程序/协议)。"""
+        """在系统文件管理器中打开本地已有目录或定位已有文件 (禁止 UNC/远程协议)。"""
         raw = (target_path or "").strip() or get_default_output_dir()
-        # 拒绝 URL 协议, 只允许本地已有路径
-        if "://" in raw:
+        # 拒绝 URL 协议及 Windows UNC 网络路径, 只允许本地已有路径
+        if "://" in raw or raw.startswith("\\\\") or raw.startswith("//"):
             return {"ok": False, "error": "仅允许打开本地路径"}
         resolved = Path(raw).expanduser().resolve()
-        if not resolved.exists():
-            return {"ok": False, "error": "路径不存在"}
+        if str(resolved).startswith("\\\\") or not resolved.exists():
+            return {"ok": False, "error": "路径不存在或非本地路径"}
         target_dir = resolved if resolved.is_dir() else resolved.parent
         try:
             if sys.platform == "win32":
                 if resolved.is_file():
-                    subprocess.Popen(["explorer.exe", f"/select,{resolved}"])
+                    s_path = str(resolved)
+                    if "," in s_path:
+                        os.startfile(str(target_dir))  # type: ignore[attr-defined]
+                    else:
+                        subprocess.Popen(["explorer.exe", "/select,", s_path])
                 else:
                     os.startfile(str(target_dir))  # type: ignore[attr-defined]
             elif sys.platform == "darwin":
@@ -487,6 +494,12 @@ def 启动桌面端(
         return 1
 
     def _清理():
+        try:
+            mgr = 远控服务._任务管理器()
+            if hasattr(mgr, "stop_all_tasks"):
+                mgr.stop_all_tasks()
+        except Exception as _e:
+            _dbg("桌面壳", f"退出停止后台任务失败(忽略): {type(_e).__name__}: {_e}")
         try:
             远控服务.停止后台()
         except Exception as _e:

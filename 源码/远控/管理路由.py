@@ -19,6 +19,7 @@
 import asyncio
 import copy
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -51,11 +52,18 @@ def _鉴权(k: Optional[str], authorization: Optional[str]) -> None:
 
 
 def _是否本机请求(request: Request) -> bool:
-    host = str(getattr(getattr(request, 'client', None), 'host', '') or '')
-    return host in ('127.0.0.1', '::1', 'testclient', 'localhost')
+    from .安全中间件 import 是否真实本机请求
+    return 是否真实本机请求(request, 允许测试客户端=True)
 
 
 def _读版本号() -> str:
+    try:
+        from 更新检查 import 取当前版本
+        ver = str(取当前版本() or '').strip()
+        if ver and ver != '0.0.0':
+            return ver
+    except Exception as e:
+        _log.debug(f'通过更新检查读取版本失败: {type(e).__name__}: {e}')
     候选 = (
         Path(get_app_base_dir()) / '脚本' / '版本.json',
         Path(__file__).resolve().parents[2] / '脚本' / '版本.json',
@@ -113,15 +121,15 @@ def _按书id定位(book_id: str) -> dict:
 def 系统总览(request: Request, k: Optional[str] = None,
          authorization: Optional[str] = Header(default=None)):
     _鉴权(k, authorization)
-    from .服务 import _任务管理器, _扫结果目录, _任务快照, 展示地址, 地址提示, 运行中
+    from .服务 import _任务管理器, _扫结果目录, _扫漫画目录, _任务快照, 展示地址, 地址提示, 运行中
     mgr = _任务管理器()
     with mgr._lock:
         tasks = list(mgr.tasks.values())
     任务快照列表 = [_任务快照(t) for t in tasks]
     运行数 = sum(1 for t in 任务快照列表 if t['状态'] in ('running', 'pending'))
     完成数 = sum(1 for t in 任务快照列表 if t['状态'] == 'completed')
-    失败数 = sum(1 for t in 任务快照列表 if t['状态'] in ('failed', 'error', 'interrupted'))
-    书籍数 = len(_扫结果目录())
+    失败数 = sum(1 for t in 任务快照列表 if t['状态'] in ('failed', 'error', 'interrupted', 'dead_pending'))
+    书籍数 = len(_扫结果目录()) + len(_扫漫画目录())
     偏好 = _取界面偏好全部()
 
     形态 = 'portable' if is_portable_mode() else ('frozen' if is_frozen() else 'source')
@@ -154,12 +162,13 @@ def 系统总览(request: Request, k: Optional[str] = None,
 
 # ---------------------------------------------------------------- 2. 事件驱动 SSE
 @router.get('/events/stream')
-async def 全局事件流(k: Optional[str] = None,
+async def 全局事件流(request: Request, k: Optional[str] = None,
               authorization: Optional[str] = Header(default=None)):
     """桌面前端 / 手机端事件驱动 SSE: 首帧发任务快照, 有变更即推, 空闲每 15s 保活。"""
     _鉴权(k, authorization)
-    from .服务 import _任务管理器, _任务快照, _恢复中断任务
+    from .服务 import _任务管理器, _任务快照, _恢复中断任务, _停机事件
     _恢复中断任务()
+    _是本机 = _是否本机请求(request)
 
     def _取当前快照():
         mgr = _任务管理器()
@@ -175,10 +184,15 @@ async def 全局事件流(k: Optional[str] = None,
             yield f"event: tasks_snapshot\ndata: {json.dumps({'任务': 初始}, ensure_ascii=False)}\n\n"
             上次心跳 = time.monotonic()
             for _ in range(12000):
+                if _停机事件.is_set():
+                    return
                 try:
                     item = await asyncio.wait_for(q.get(), timeout=1.0)
                     ev_name = item.get('event', 'notice')
                     ev_data = item.get('data', {})
+                    # 关闭确认弹窗只面向本机桌面窗口, 绝不推给局域网/远端浏览器
+                    if ev_name == 'window_close_requested' and not _是本机:
+                        continue
                     yield f"event: {ev_name}\ndata: {json.dumps(ev_data, ensure_ascii=False)}\n\n"
                     # 若有任务相关事件, 顺手检测并刷新任务快照
                     当前 = _取当前快照()
@@ -188,6 +202,8 @@ async def 全局事件流(k: Optional[str] = None,
                         yield f"event: tasks_update\ndata: {json.dumps({'任务': 当前}, ensure_ascii=False)}\n\n"
                     上次心跳 = time.monotonic()
                 except asyncio.TimeoutError:
+                    if _停机事件.is_set():
+                        return
                     # 轻量状态差异检查 (兼容未走总线直接写 TaskManager 的运行线程)
                     当前 = _取当前快照()
                     新签名 = json.dumps(当前, ensure_ascii=False, sort_keys=True)
@@ -349,25 +365,63 @@ def _用户站点配置路径() -> Path:
     return Path(resolve_data_file('站点配置.json', copy_default_from_resource_if_missing=False))
 
 
-def _读用户站点配置() -> dict:
+def _读用户站点配置() -> list:
+    """读取用户自定义站点配置，统一返回全库约定的 list[dict] 结构。
+
+    兼容迁移: 若旧版本曾误写成 {"sites": {domain: rule}} 字典，自动展开回 list[dict]。
+    """
     p = _用户站点配置路径()
     if not p.is_file():
-        return {'sites': {}}
+        return []
     try:
         d = json.loads(p.read_text(encoding='utf-8'))
-        if isinstance(d, dict):
-            if 'sites' not in d or not isinstance(d['sites'], dict):
-                d['sites'] = {}
-            return d
+        if isinstance(d, list):
+            return [item for item in d if isinstance(item, dict) and item.get('domain')]
+        if isinstance(d, dict) and isinstance(d.get('sites'), dict):
+            migrated = []
+            for dom, rule in sorted(d['sites'].items()):
+                if isinstance(rule, dict):
+                    item = {'domain': str(dom).strip().lower(), **rule}
+                    migrated.append(item)
+            return migrated
     except Exception as e:
         _log.debug(f'读取站点配置失败 ({p}): {type(e).__name__}: {e}')
-    return {'sites': {}}
+    return []
 
 
-def _写用户站点配置(cfg: dict) -> None:
+def _规范化站点条目(domain: str, body: dict, existing: Optional[dict] = None) -> dict:
+    """将请求载荷归一化为 sites_config / 选择器自愈 兼容的标准条目。"""
+    entry = dict(existing) if isinstance(existing, dict) else {}
+    entry['domain'] = domain
+    for k2, v in body.items():
+        if k2 in ('domain', 'content_selector'):
+            continue
+        if v is not None:
+            entry[k2] = v
+    # 兼容前端单数 content_selector 字符串与标准 content_selectors 列表
+    raw_sels = body.get('content_selectors')
+    single_sel = body.get('content_selector')
+    if isinstance(raw_sels, list):
+        sels = [str(x).strip() for x in raw_sels if str(x or '').strip()]
+        if sels:
+            entry['content_selectors'] = sels
+        else:
+            entry.pop('content_selectors', None)
+    elif isinstance(single_sel, str):
+        sels = [x.strip() for x in single_sel.split(',') if x.strip()]
+        if sels:
+            entry['content_selectors'] = sels
+        else:
+            entry.pop('content_selectors', None)
+    if not entry.get('pattern'):
+        entry['pattern'] = 'html_selector'
+    return entry
+
+
+def _写用户站点配置(items: list) -> None:
     from 净化规则 import _原子写字节
     p = _用户站点配置路径()
-    _原子写字节(p, (json.dumps(cfg, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
+    _原子写字节(p, (json.dumps(items, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
     try:
         import sites_config
         sites_config.reload_runtime_config()
@@ -379,19 +433,23 @@ def _写用户站点配置(cfg: dict) -> None:
 def 获取站点列表(k: Optional[str] = None,
            authorization: Optional[str] = Header(default=None)):
     _鉴权(k, authorization)
-    cfg = _读用户站点配置()
-    sites = cfg.get('sites') or {}
+    items = _读用户站点配置()
     适配器数 = 0
     try:
         import sites_config
-        适配器字典 = getattr(sites_config, '_ADAPTERS', None) or {}
+        if hasattr(sites_config, 'load_adapters'):
+            sites_config.load_adapters()
+        适配器字典 = getattr(sites_config, 'ADAPTERS', None) or {}
         适配器数 = len(适配器字典)
     except Exception as e:
         _log.debug(f'读取适配器统计失败: {type(e).__name__}: {e}')
     列表 = []
-    for dom, rule in sorted(sites.items()):
-        if isinstance(rule, dict):
-            列表.append({'domain': dom, **rule})
+    for item in sorted(items, key=lambda x: str(x.get('domain', '')).lower()):
+        out = dict(item)
+        sels = out.get('content_selectors')
+        if isinstance(sels, list) and sels and not out.get('content_selector'):
+            out['content_selector'] = ', '.join(str(x) for x in sels if x)
+        列表.append(out)
     return {'站点': 列表, '总数': len(列表), '已加载适配器数': 适配器数}
 
 
@@ -404,12 +462,16 @@ def 保存站点规则(body: dict, k: Optional[str] = None,
     domain = str(body.get('domain', '') or '').strip().lower()
     if not domain or '/' in domain or ' ' in domain:
         raise HTTPException(status_code=400, detail='请提供合法的 domain')
-    rule = {k2: v for k2, v in body.items() if k2 != 'domain'}
-    cfg = _读用户站点配置()
-    cfg['sites'][domain] = rule
-    _写用户站点配置(cfg)
+    items = _读用户站点配置()
+    idx = next((i for i, it in enumerate(items) if str(it.get('domain', '')).strip().lower() == domain), -1)
+    updated = _规范化站点条目(domain, body, existing=items[idx] if idx >= 0 else None)
+    if idx >= 0:
+        items[idx] = updated
+    else:
+        items.append(updated)
+    _写用户站点配置(items)
     _事件总线.发布('sites_updated', {'domain': domain, 'action': 'upsert'})
-    return {'ok': True, 'domain': domain}
+    return {'ok': True, 'domain': domain, '站点': updated}
 
 
 @router.delete('/sites/{domain}')
@@ -417,11 +479,11 @@ def 删除站点规则(domain: str, k: Optional[str] = None,
            authorization: Optional[str] = Header(default=None)):
     _鉴权(k, authorization)
     dom = (domain or '').strip().lower()
-    cfg = _读用户站点配置()
-    if dom not in cfg['sites']:
+    items = _读用户站点配置()
+    新列表 = [it for it in items if str(it.get('domain', '')).strip().lower() != dom]
+    if len(新列表) == len(items):
         raise HTTPException(status_code=404, detail='站点规则不存在')
-    del cfg['sites'][dom]
-    _写用户站点配置(cfg)
+    _写用户站点配置(新列表)
     _事件总线.发布('sites_updated', {'domain': dom, 'action': 'delete'})
     return {'ok': True, 'domain': dom}
 
@@ -442,9 +504,23 @@ def 获取自愈与广告词待审(k: Optional[str] = None,
         import 广告词自学习 as _ad
         raw = _ad.列出待审广告词()
         if isinstance(raw, dict):
-            for dom, items in raw.items():
-                for it in (items or []):
-                    广告词待审.append({'domain': dom, **(it if isinstance(it, dict) else {'文本': str(it)})})
+            for dom, info in raw.items():
+                if hasattr(_ad, '待审词条'):
+                    for row in (_ad.待审词条(dom) or []):
+                        if isinstance(row, dict):
+                            广告词待审.append({
+                                'domain': dom,
+                                '文本': str(row.get('词', row.get('文本', '')) or ''),
+                                '次数': int(row.get('次数', 1) or 1),
+                                '样本': row.get('样本', []),
+                            })
+                elif isinstance(info, dict) and isinstance(info.get('词语'), dict):
+                    for word, meta in info['词语'].items():
+                        广告词待审.append({
+                            'domain': dom,
+                            '文本': str(word),
+                            '次数': int((meta or {}).get('次数', 1) or 1),
+                        })
         elif isinstance(raw, list):
             广告词待审 = list(raw)
     except Exception as e:
@@ -499,19 +575,46 @@ def 处置死书条目(body: dict, k: Optional[str] = None,
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail='请求体须为 JSON 对象')
     action = str(body.get('action', '') or '')
-    key = str(body.get('key', body.get('url', '')) or '').strip()
-    if not key or action not in ('ignore', 'restore', 'remove', 'delete'):
+    raw_key = str(body.get('key', '') or '').strip()
+    raw_url = str(body.get('url', '') or '').strip()
+    if not (raw_key or raw_url) or action not in ('ignore', 'restore', 'remove', 'delete'):
         raise HTTPException(status_code=400, detail='需提供 key/url 与合法 action(ignore|restore|remove|delete)')
     import 死书处理 as _dead
+    # 兼容哈希键与原始网址双向解析: ignore/remove 需哈希键，restore/delete 需网址
+    hash_key = raw_key
+    target_url = raw_url
+    try:
+        for rec in (_dead.列出() or []):
+            if raw_key and rec.get('键') == raw_key:
+                target_url = target_url or str(rec.get('网址', '') or '')
+                break
+            if (raw_url or raw_key) and rec.get('网址') == (raw_url or raw_key):
+                hash_key = str(rec.get('键', '') or '') or hash_key
+                target_url = str(rec.get('网址', '') or '')
+                break
+    except Exception as e:
+        _log.debug(f'反查死书条目键失败(回退原入参): {type(e).__name__}: {e}')
+
     if action == 'ignore':
-        ok = _dead.设状态(key, '已忽略')
+        ok = _dead.设状态(hash_key or target_url, '已忽略')
         res = {'ok': bool(ok)}
     elif action == 'restore':
-        res = {'ok': True, '详情': _dead.标记已恢复(key)}
+        res = {'ok': True, '详情': _dead.标记已恢复(target_url or hash_key)}
     elif action == 'remove':
-        res = {'ok': bool(_dead.移除记录(key))}
+        res = {'ok': bool(_dead.移除记录(hash_key or target_url))}
     else:
-        详情 = _dead.删除书记录(key, 任务id=str(body.get('task_id', '') or ''))
+        from .服务 import _任务管理器
+        mgr = _任务管理器()
+        task_id = str(body.get('task_id', '') or '').strip()
+        if not task_id and target_url:
+            with mgr._lock:
+                for tid, t in mgr.tasks.items():
+                    if t.url == target_url:
+                        task_id = tid
+                        break
+        详情 = _dead.删除书记录(target_url or hash_key, task_manager=mgr, 任务id=task_id)
+        if hash_key:
+            _dead.设状态(hash_key, '已删除')
         res = {'ok': True, '详情': 详情}
     _事件总线.发布('deadbooks_updated', {'action': action})
     return res
@@ -527,15 +630,19 @@ def 获取历史记录(q: str = '', limit: int = 100, k: Optional[str] = None,
     try:
         from 站点历史 import 取站点历史
         sh = 取站点历史()
-        raw = getattr(sh, '_data', None) or {}
-        if isinstance(raw, dict):
-            for dom, info in raw.items():
-                if not isinstance(info, dict):
-                    continue
-                if kw and kw not in dom.lower() and kw not in json.dumps(info, ensure_ascii=False).lower():
-                    continue
-                站点记录.append({'域名': dom, **info})
-            站点记录.sort(key=lambda x: str(x.get('最近抓取', '')), reverse=True)
+        lock = getattr(sh, '_io_lock', None)
+        if lock is not None:
+            with lock:
+                raw = dict(getattr(sh, '_数据', None) or getattr(sh, '_data', None) or {})
+        else:
+            raw = dict(getattr(sh, '_数据', None) or getattr(sh, '_data', None) or {})
+        for dom, info in raw.items():
+            if not isinstance(info, dict):
+                continue
+            if kw and kw not in dom.lower() and kw not in json.dumps(info, ensure_ascii=False).lower():
+                continue
+            站点记录.append({'域名': dom, **info})
+        站点记录.sort(key=lambda x: str(x.get('最近抓取', x.get('最近时间', ''))), reverse=True)
     except Exception as e:
         _log.debug(f'读取站点历史失败: {type(e).__name__}: {e}')
     return {'站点历史': 站点记录[:limit], '总数': len(站点记录)}
@@ -575,14 +682,27 @@ def 更新设置(body: dict, request: Request, k: Optional[str] = None,
             if key == '关闭行为' and val not in ('ask', 'tray', 'exit'):
                 raise HTTPException(status_code=400, detail='关闭行为仅支持 ask / tray / exit')
             if key == '默认线程':
-                val = max(1, min(32, int(val)))
+                try:
+                    if isinstance(val, bool):
+                        raise ValueError('bool')
+                    val = max(1, min(32, int(val)))
+                except (TypeError, ValueError):
+                    raise HTTPException(status_code=400, detail='默认线程须为 1~32 的整数')
             if key == '默认延迟':
-                val = max(0.0, min(60.0, float(val)))
+                try:
+                    if isinstance(val, bool):
+                        raise ValueError('bool')
+                    fval = float(val)
+                    if not math.isfinite(fval):
+                        raise ValueError('non-finite')
+                    val = max(0.0, min(60.0, fval))
+                except (TypeError, ValueError):
+                    raise HTTPException(status_code=400, detail='默认延迟须为 0~60 的有限数字')
             if key == '默认输出目录':
                 if not _是否本机请求(request):
                     raise HTTPException(status_code=403, detail='默认输出目录仅限本机修改')
                 val = str(val or '').strip()
-                if '://' in val:
+                if '://' in val or val.startswith(('\\\\', '//')):
                     raise HTTPException(status_code=400, detail='默认输出目录必须为本地文件夹路径')
                 if val and os.path.isfile(val):
                     raise HTTPException(status_code=400, detail='默认输出目录不能指向已有文件')
@@ -595,9 +715,32 @@ def 更新设置(body: dict, request: Request, k: Optional[str] = None,
         if not _是否本机请求(request):
             raise HTTPException(status_code=403, detail='远控服务配置仅限本机修改')
         cfg = copy.deepcopy(取配置())
-        for key in ('启用', '端口', '绑定', '外链前缀', '推送'):
-            if key in 远控入参:
-                cfg[key] = 远控入参[key]
+        if '启用' in 远控入参:
+            if not isinstance(远控入参['启用'], bool):
+                raise HTTPException(status_code=400, detail='远控启用须为布尔值')
+            cfg['启用'] = 远控入参['启用']
+        if '端口' in 远控入参:
+            try:
+                if isinstance(远控入参['端口'], bool):
+                    raise ValueError('bool')
+                port_i = int(远控入参['端口'])
+                if not (1 <= port_i <= 65535):
+                    raise ValueError('range')
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail='远控端口须为 1~65535 的整数')
+            cfg['端口'] = port_i
+        if '绑定' in 远控入参:
+            if not isinstance(远控入参['绑定'], str) or not 远控入参['绑定'].strip():
+                raise HTTPException(status_code=400, detail='远控绑定地址无效')
+            cfg['绑定'] = 远控入参['绑定'].strip()
+        if '外链前缀' in 远控入参:
+            if not isinstance(远控入参['外链前缀'], str):
+                raise HTTPException(status_code=400, detail='外链前缀须为字符串')
+            cfg['外链前缀'] = 远控入参['外链前缀'].strip()
+        if '推送' in 远控入参:
+            if not isinstance(远控入参['推送'], dict):
+                raise HTTPException(status_code=400, detail='推送配置须为对象')
+            cfg['推送'] = 远控入参['推送']
         if not 保存配置(cfg):
             raise HTTPException(status_code=500, detail='保存远控配置失败')
 
@@ -725,7 +868,7 @@ def 重命名书库分组(body: dict, k: Optional[str] = None,
     return {'ok': True, **saved}
 
 
-@router.delete('/library/groups/{group_name}')
+@router.delete('/library/groups/{group_name:path}')
 def 删除书库分组(group_name: str, k: Optional[str] = None,
            authorization: Optional[str] = Header(default=None)):
     """删除分组标签 (不会删除任何本地书文件，原组内书籍自动归为未分组)。"""
@@ -813,12 +956,12 @@ def _弹出本地目录选择框(initial_dir: str = '') -> str:
 
 
 def _打开本地路径(target_path: str) -> dict:
-    """安全地在系统文件管理器中打开本地目录或选中已有文件 (绝不执行程序或外部协议)。"""
+    """安全地在系统文件管理器中打开本地目录或选中已有文件 (绝不执行程序或外部协议/UNC)。"""
     raw = str(target_path or '').strip()
     if not raw:
         raw = str(_取界面偏好全部().get('默认输出目录') or get_default_output_dir())
-    if '://' in raw:
-        raise HTTPException(status_code=400, detail='仅允许打开本地文件系统路径')
+    if '://' in raw or raw.startswith(('\\\\', '//')):
+        raise HTTPException(status_code=400, detail='仅允许打开本地文件系统路径（禁止协议与 UNC 共享路径）')
     resolved = Path(raw).expanduser().resolve()
     if not resolved.exists():
         # 若文件尚未落盘但上级目录存在，则打开上级目录
@@ -832,8 +975,8 @@ def _打开本地路径(target_path: str) -> dict:
     target_dir = resolved.parent if is_file else resolved
     try:
         if sys.platform == 'win32':
-            if is_file:
-                subprocess.Popen(['explorer.exe', f'/select,{resolved}'])
+            if is_file and ',' not in str(resolved):
+                subprocess.Popen(['explorer.exe', '/select,', str(resolved)])
             else:
                 os.startfile(str(target_dir))  # type: ignore[attr-defined]
         elif sys.platform == 'darwin':

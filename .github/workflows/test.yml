@@ -31,6 +31,20 @@ jobs:
           python-version: '3.14'
           cache: 'pip'
 
+      - name: Setup Node.js (for modern Web UI)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: '前端/package-lock.json'
+
+      - name: Build Modern Web UI (源码/远控/web_dist)
+        shell: bash
+        run: |
+          if [ -f "前端/package.json" ]; then
+            (cd 前端 && npm ci && npm run build)
+          fi
+
       # 离线测试不联网, 但被测模块 import 链需要 requirements 里的依赖
       # (requests/bs4/selenium 等); ddddocr/onnxruntime 体积大但 build 同样要装
       # -c requirements-lock.txt: 钉精确版本, 防上游跳版本致"本机能跑 CI 跑不了"
@@ -59,3 +73,6 @@ jobs:
       # 公开形态无本地适配器 ⇒ 恒通过；本机全功能形态才有实际校验价值。
       - name: Run site-strategy stage coverage check
         run: python 脚本/检查阶段覆盖.py --严格
+
+      - name: Run privacy redline scan (CI mode)
+        run: python 脚本/红线扫描.py --ci

@@ -14,7 +14,10 @@ sys.path.insert(0, str(_BASE / "脚本"))
 
 import probe_adapter  # noqa: E402
 
-SAMPLES = _BASE / "测试样本"
+SAMPLES = _BASE / "测试样本_本地"
+if not SAMPLES.is_dir():
+    print(f"[SKIP] 未找到本地快照目录: {SAMPLES} (公开形态无站点快照, 正常跳过)")
+    sys.exit(0)
 
 # 已知真值: 文件名特征 -> 真实 pattern (据 sites_config.py)
 GROUND_TRUTH = {

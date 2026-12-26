@@ -49,9 +49,10 @@ _环境_库 = 'NC_EXT_COOKIES'
 _环境_白名单 = 'NC_EXT_WHITELIST'
 _锁 = threading.RLock()
 
-# Phase 3 (T3.3): 浏览器伴侣扩展 DOM 接收暂存池 (LRU 上限 200 页, 单页限 8MB, TTL 1 小时)
+# Phase 3 (T3.3): 浏览器伴侣扩展 DOM 接收暂存池 (LRU 上限 200 页且总计 ≤64MB, 单页限 8MB, TTL 1 小时)
 _DOM_最大条数 = 200
 _DOM_单页字节上限 = 8 * 1024 * 1024
+_DOM_总字节上限 = 64 * 1024 * 1024
 _DOM_有效期秒 = 3600
 _DOM缓存: 'OrderedDict[str, dict]' = OrderedDict()
 
@@ -193,18 +194,18 @@ def _记心跳(request: Request) -> None:
 
 
 def _要求本机(request: Request) -> None:
-    """仅 127.0.0.1/::1 可调用 (手机远控不受影响: 它走的是 /api/v1/tasks)。"""
-    客户端 = getattr(getattr(request, 'client', None), 'host', '') or ''
-    if 客户端 not in ('127.0.0.1', '::1'):
+    """仅本机回环直连可调用，拦截局域网及 Tailscale/反代转发流量。"""
+    from .安全中间件 import 是否真实本机请求
+    if not 是否真实本机请求(request, 允许测试客户端=False):
         raise HTTPException(status_code=403, detail='该接口仅限本机调用')
 
 
 @router.get('/ping')
 def ext_ping(request: Request, k: Optional[str] = None,
              authorization: Optional[str] = Header(default=None)):
+    _要求本机(request)
     _要求token(k, authorization)
     _记心跳(request)
-    _要求本机(request)
     return {'ok': True, 'service': '拾卷·凭据中继', 'version': 1,
             'cookies_path': 库路径(), 'whitelist': 取白名单()}
 
@@ -212,18 +213,16 @@ def ext_ping(request: Request, k: Optional[str] = None,
 @router.get('/whitelist')
 def ext_get_whitelist(request: Request, k: Optional[str] = None,
                       authorization: Optional[str] = Header(default=None)):
-    _要求token(k, authorization)
-    _记心跳(request)
     _要求本机(request)
+    _要求token(k, authorization)
     return {'domains': 取白名单()}
 
 
 @router.post('/whitelist')
 def ext_set_whitelist(request: Request, payload: dict, k: Optional[str] = None,
                       authorization: Optional[str] = Header(default=None)):
-    _要求token(k, authorization)
-    _记心跳(request)
     _要求本机(request)
+    _要求token(k, authorization)
     域s = payload.get('domains') if isinstance(payload, dict) else None
     if not isinstance(域s, list):
         raise HTTPException(status_code=400, detail='domains 必须是字符串数组')
@@ -242,9 +241,9 @@ def ext_push_cookies(request: Request, payload: dict, k: Optional[str] = None,
              'cookies': [{'name':'a','value':'1','expirationDate':...}]}
      或   {'domain': ..., 'cookie_string': 'a=1; b=2'}
     """
+    _要求本机(request)
     _要求token(k, authorization)
     _记心跳(request)
-    _要求本机(request)
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail='请求体必须是 JSON 对象')
     域名 = _规范化域(str(payload.get('domain', '')))
@@ -257,6 +256,7 @@ def ext_push_cookies(request: Request, payload: dict, k: Optional[str] = None,
         串 = _拼cookie串(payload['cookies'])
     else:
         串 = str(payload.get('cookie_string', '') or '').strip()
+    串 = 串.replace('\r', '').replace('\n', '').strip()
     if not 串:
         raise HTTPException(status_code=400, detail='没有可写入的 Cookie (全部为空或已过期)')
     with _锁:
@@ -275,11 +275,11 @@ def ext_push_dom(request: Request, payload: dict, k: Optional[str] = None,
     """Phase 3 (T3.3): 接收浏览器扩展推送的已过盾/已渲染页面 DOM。
 
     请求体: {'url': 'https://...', 'html': '<html>...', 'kind': 'chapter'|'catalog', 'title'?: '...'}
-    安全护栏: token + 仅本机 + 域名白名单 + SSRF 公网 URL 校验 + 8MB 上限。
+    安全护栏: 仅本机 + token + 域名白名单 + SSRF 公网 URL 校验 + 8MB 上限。
     """
+    _要求本机(request)
     _要求token(k, authorization)
     _记心跳(request)
-    _要求本机(request)
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail='请求体必须是 JSON 对象')
     url = str(payload.get('url', '') or '').strip()
@@ -289,7 +289,8 @@ def ext_push_dom(request: Request, payload: dict, k: Optional[str] = None,
         raise HTTPException(status_code=400, detail='kind 仅支持 chapter / catalog')
     if not url or not isinstance(html_str, str) or not html_str.strip():
         raise HTTPException(status_code=400, detail='缺少 url 或 html')
-    if len(html_str.encode('utf-8', errors='ignore')) > _DOM_单页字节上限:
+    html_bytes = len(html_str.encode('utf-8', errors='ignore'))
+    if html_bytes > _DOM_单页字节上限:
         raise HTTPException(status_code=413, detail='HTML 体积超过 8MB 上限')
     try:
         from sites_config import validate_public_url
@@ -297,7 +298,8 @@ def ext_push_dom(request: Request, payload: dict, k: Optional[str] = None,
     except ValueError as e:
         raise HTTPException(status_code=400, detail=f'URL 校验失败: {e}')
     except Exception as e:
-        _log.debug(f'SSRF 校验模块加载异常: {type(e).__name__}: {e}')
+        _log.debug(f'SSRF 校验模块异常: {type(e).__name__}: {e}')
+        raise HTTPException(status_code=400, detail='URL 安全校验不可用')
 
     域名 = _规范化域(urlparse(url).hostname or '')
     if not 域名 or not _在白名单(域名):
@@ -337,6 +339,10 @@ def ext_push_dom(request: Request, payload: dict, k: Optional[str] = None,
         _DOM缓存.move_to_end(url)
         while len(_DOM缓存) > _DOM_最大条数:
             _DOM缓存.popitem(last=False)
+        总字节 = sum(int(v.get('size', 0)) for v in _DOM缓存.values())
+        while 总字节 > _DOM_总字节上限 and len(_DOM缓存) > 1:
+            _, evicted = _DOM缓存.popitem(last=False)
+            总字节 -= int(evicted.get('size', 0))
 
     try:
         from .事件总线 import 总线 as _事件总线
@@ -355,9 +361,8 @@ def ext_push_dom(request: Request, payload: dict, k: Optional[str] = None,
 def ext_recent_dom(request: Request, limit: int = 20, k: Optional[str] = None,
                    authorization: Optional[str] = Header(default=None)):
     """查看最近通过浏览器扩展推入的 DOM 列表 (不含原始大 HTML)。"""
-    _要求token(k, authorization)
-    _记心跳(request)
     _要求本机(request)
+    _要求token(k, authorization)
     limit = max(1, min(100, int(limit or 20)))
     now = time.time()
     with _锁:

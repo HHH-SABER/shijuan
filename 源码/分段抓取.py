@@ -295,7 +295,8 @@ def 合并分段(分段文件列表, 输出路径: str, *, 书名: str = '',
                     无号章[题] = 文
 
     目标总数 = int(期望总章数) if 期望总章数 else max(max(章表.keys(), default=0), 最大段止)
-    缺章 = [n for n in range(1, 目标总数 + 1) if n not in 章表] if 目标总数 else []
+    缺章 = ([n for n in range(1, 目标总数 + 1) if n not in 章表]
+           if (目标总数 and 目标总数 <= 20000) else [])
     空章 = [n for n in sorted(章表) if _有效字数(章表[n][1]) == 0]
 
     输出块 = []
@@ -362,7 +363,8 @@ def 审计缺口(文件路径: str, 期望总章数: int = None) -> dict:
             if 号 not in 号表 or _有效字数(ch['正文']) > _有效字数(号表[号]):
                 号表[号] = ch['正文']
     目标总数 = int(期望总章数) if 期望总章数 else max(号表.keys(), default=len(章节们))
-    缺章 = [n for n in range(1, 目标总数 + 1) if n not in 号表] if 目标总数 else []
+    缺章 = ([n for n in range(1, 目标总数 + 1) if n not in 号表]
+           if (目标总数 and 目标总数 <= 20000) else [])
     空章 = [n for n in sorted(号表) if _有效字数(号表[n]) == 0]
     待补 = sorted(set(缺章) | set(空章))
     总字数 = sum(_有效字数(ch['正文']) for ch in 章节们)

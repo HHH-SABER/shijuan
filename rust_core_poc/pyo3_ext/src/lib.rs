@@ -162,6 +162,9 @@ fn is_乱码_char(c: char) -> bool {
 fn is_标点(c: char) -> bool {
     matches!(c, '，'|'。'|'！'|'？'|'；'|'：'|'、'|'…'|'—'|'·'|','|'!'|'?'|';'|':'|'~'|'.'|'-'|'('|')'|'（'|'）'|'['|']'|'【'|'】'|'《'|'》'|'\u{201c}'|'\u{201d}'|'\u{2018}'|'\u{2019}'|'"'|'\'')
 }
+fn is_latin_ext_or_endash(c: char) -> bool {
+    matches!(c as u32, 0x00c0..=0x024f | 0x2013)
+}
 fn 乱码串总长(text: &str) -> usize {
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
@@ -169,7 +172,11 @@ fn 乱码串总长(text: &str) -> usize {
     let mut run = 0usize;
     for i in 0..=n {
         let c = if i < n { chars[i] } else { '\n' };
-        let allowed = is_cjk(c) || (c.is_ascii() && c.is_alphanumeric()) || c.is_whitespace() || is_标点(c);
+        let allowed = is_cjk(c)
+            || (c.is_ascii() && c.is_alphanumeric())
+            || is_latin_ext_or_endash(c)
+            || c.is_whitespace()
+            || is_标点(c);
         if !allowed {
             run += 1;
         } else {
@@ -183,7 +190,7 @@ fn 乱码串总长(text: &str) -> usize {
 }
 fn 取round(x: f64, d: i32) -> f64 {
     let m = 10f64.powi(d);
-    (x * m).round() / m
+    (x * m).round_ties_even() / m
 }
 fn 评分长度(净: usize) -> f64 {
     if 净 >= 阈值长 {

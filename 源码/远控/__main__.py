@@ -21,7 +21,7 @@ def main():
     print(f"[远控] 服务地址 : http://{host}:{port}/")
     print(f"[远控] 访问 token: {cfg.get('token', '')}")
     print("[远控] 面板打开后输入该 token 即可使用; 外网访问建议 tailscale serve 反代")
-    uvicorn.run(app, host=host, port=port, log_level="warning")
+    uvicorn.run(app, host=host, port=port, log_level="warning", timeout_graceful_shutdown=3)
 
 
 if __name__ == "__main__":

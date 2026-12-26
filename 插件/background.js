@@ -101,6 +101,7 @@ async function 建抓取任务(参数) {
     mode: 参数.mode === 'range' ? 'range' : 'full',
     resume: true,
     unique_title: true,
+    source: '插件',
   };
   if (体.mode === 'range') {
     体.chapter_range = [Number(参数.start), Number(参数.end)];
@@ -109,9 +110,9 @@ async function 建抓取任务(参数) {
     const 结果 = await 调任务接口(体);
     return { ok: true, data: { ...结果, 唤起: false } };
   } catch (e) {
-    // 连接失败 (程序没开) → 走协议唤起; 其他错误 (如 URL 校验失败) 直接报
+    // 仅纯网络连接失败 (程序未运行) 时走协议唤起; 业务/HTTP 5xx 错误直接报错
     const 文本 = String(e.message || e);
-    if (/Failed to fetch|NetworkError|ERR_CONNECTION|HTTP 5\d\d/i.test(文本)) {
+    if (/Failed to fetch|NetworkError|ERR_CONNECTION/i.test(文本)) {
       try {
         await 唤起程序(参数);
         return { ok: true, data: { 唤起: true } };
@@ -123,14 +124,29 @@ async function 建抓取任务(参数) {
   }
 }
 
-async function 推送域名(domain) {
-  let cookies = [];
+async function 推送域名(domain, url = '') {
+  const seen = new Map();
+  const 合并 = (list) => {
+    for (const c of (list || [])) {
+      if (!c || !c.name) continue;
+      const key = `${c.name}\t${c.domain || ''}\t${c.path || '/'}`;
+      if (!seen.has(key)) seen.set(key, c);
+    }
+  };
   try {
-    cookies = await chrome.cookies.getAll({ domain });
+    // 若有页面 URL (含 https://www.xxx/...), getAll({ url }) 可一并拿到父域 .xxx 的 Cookie
+    if (url && /^https?:\/\//i.test(url)) {
+      合并(await chrome.cookies.getAll({ url }));
+    }
+    合并(await chrome.cookies.getAll({ domain }));
+    if (seen.size === 0 && domain && !url) {
+      try { 合并(await chrome.cookies.getAll({ url: `https://${domain}/` })); } catch (e) { /* 忽略 */ }
+    }
   } catch (e) {
     throw new Error('未授予该站点 Cookie 权限，请点「推送当前站 Cookie」授权');
   }
-  if (!cookies || cookies.length === 0) {
+  const cookies = Array.from(seen.values());
+  if (cookies.length === 0) {
     throw new Error('该站点没有可推送的 Cookie，或尚未授予访问权限');
   }
   return 调接口('/cookies', 'POST', {
@@ -194,7 +210,19 @@ async function 推送DOM(参数) {
 // chrome.alarms 的浏览器 —— 顶层抛错会让整个 service worker 失效)
 try {
   if (chrome.alarms && chrome.alarms.create) {
-    chrome.alarms.create('凭据同步', { periodInMinutes: 2 });
+    const 确保定时 = () => {
+      if (chrome.alarms.get) {
+        chrome.alarms.get('凭据同步', (existing) => {
+          try { void chrome.runtime.lastError; } catch (e) { /* 忽略 */ }
+          if (!existing) {
+            chrome.alarms.create('凭据同步', { periodInMinutes: 2 });
+          }
+        });
+      } else {
+        chrome.alarms.create('凭据同步', { periodInMinutes: 2 });
+      }
+    };
+    确保定时();
   }
 } catch (e) { /* 该浏览器不支持周期任务: 只保留手动推送 */ }
 
@@ -218,7 +246,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg.type === 'ping') {
         sendResponse({ ok: true, data: await 调接口('/ping') });
       } else if (msg.type === 'push') {
-        sendResponse({ ok: true, data: await 推送域名(msg.domain) });
+        sendResponse({ ok: true, data: await 推送域名(msg.domain, msg.url || '') });
       } else if (msg.type === 'pushDom') {
         sendResponse({ ok: true, data: await 推送DOM(msg) });
       } else if (msg.type === 'crawl') {

@@ -120,12 +120,22 @@ function 申请站点权限(domain) {
   if (!domain || !chrome.permissions || !chrome.permissions.request) {
     return Promise.resolve(true);
   }
-  const origins = [
+  const 集合 = new Set([
     `http://${domain}/*`,
     `https://${domain}/*`,
     `http://*.${domain}/*`,
     `https://*.${domain}/*`,
-  ];
+  ]);
+  // 若为 www.example.com 等二级子域, 同步申请父域权限以完整读取 .example.com Cookie
+  const parts = domain.split('.');
+  if (parts.length >= 3 && parts[0] === 'www') {
+    const parent = parts.slice(1).join('.');
+    集合.add(`http://${parent}/*`);
+    集合.add(`https://${parent}/*`);
+    集合.add(`http://*.${parent}/*`);
+    集合.add(`https://*.${parent}/*`);
+  }
+  const origins = Array.from(集合);
   return new Promise((resolve) => {
     try {
       chrome.permissions.request({ origins }, (granted) => {
@@ -190,7 +200,7 @@ if (模式框) {
   const 获权 = await 申请站点权限(当前域);
   if (!获权) return 设状态('❌ 未授予该站点 Cookie 访问权限', true);
   设状态('推送中…');
-  const r = await 发消息({ type: 'push', domain: 当前域 });
+  const r = await 发消息({ type: 'push', domain: 当前域, url: 当前网址 });
   if (r && r.ok) 设状态(`✅ 已推送 ${r.data.count} 条 Cookie（${r.data.domain}）`);
   else 设状态('❌ ' + ((r && r.error) || '失败'), true);
 });
@@ -203,7 +213,7 @@ if (模式框) {
   const r1 = await 发消息({ type: 'addWhitelist', domain: 当前域 });
   if (!r1 || !r1.ok) return 设状态('❌ ' + ((r1 && r1.error) || '加白名单失败'), true);
   设状态('推送中…');
-  const r2 = await 发消息({ type: 'push', domain: 当前域 });
+  const r2 = await 发消息({ type: 'push', domain: 当前域, url: 当前网址 });
   if (r2 && r2.ok) 设状态(`✅ 已加入白名单并推送 ${r2.data.count} 条 Cookie`);
   else 设状态('❌ ' + ((r2 && r2.error) || '推送失败'), true);
 });

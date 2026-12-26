@@ -26,7 +26,7 @@ import sys
 根 = pathlib.Path(__file__).resolve().parent.parent
 私有仓 = 根.parent / '拾卷-私有资产.git'
 
-依赖 = ['flet', 'bs4', 'requests', 'lxml', 'cloudscraper', 'PIL', 'yaml']
+依赖 = ['bs4', 'requests', 'lxml', 'cloudscraper', 'PIL', 'fastapi', 'uvicorn', 'pystray', 'ebooklib']
 私有资产 = ['站点适配_本地', '测试样本_本地', '测试_本地', '数据']
 
 结果 = []   # (是否OK, 文本, 建议)
@@ -49,13 +49,34 @@ def 检查解释器():
 
 def 检查依赖(py):
     缺 = []
-    for 名 in 依赖:
+    if py and pathlib.Path(py).resolve() != pathlib.Path(sys.executable).resolve():
+        # 检查项目实际目标解释器里的依赖, 避免系统 python 运行自检时误判
+        脚本 = (
+            "import importlib.util, json, sys;"
+            "mods = json.loads(sys.argv[1]);"
+            "miss = [m for m in mods if importlib.util.find_spec(m) is None];"
+            "print(json.dumps(miss))"
+        )
         try:
-            有 = importlib.util.find_spec(名) is not None
-        except (ImportError, ValueError):
-            有 = False
-        if not 有:
-            缺.append(名)
+            import json as _json
+            r = subprocess.run(
+                [str(py), '-c', 脚本, _json.dumps(依赖)],
+                capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                缺 = _json.loads(r.stdout.strip().splitlines()[-1])
+            else:
+                缺 = list(依赖)
+        except Exception:
+            缺 = list(依赖)
+    else:
+        for 名 in 依赖:
+            try:
+                有 = importlib.util.find_spec(名) is not None
+            except (ImportError, ValueError):
+                有 = False
+            if not 有:
+                缺.append(名)
     if 缺:
         记(False, f'依赖: 缺 {", ".join(缺)}',
             '在项目根执行：.venv\\Scripts\\python.exe -m pip install -r requirements.txt')

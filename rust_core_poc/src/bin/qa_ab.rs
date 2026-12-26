@@ -46,6 +46,10 @@ fn is_标点(c: char) -> bool {
         |'('|')'|'（'|'）'|'['|']'|'【'|'】'|'《'|'》'|'\u{201c}'|'\u{201d}'|'\u{2018}'|'\u{2019}'|'"'|'\'')
 }
 
+fn is_latin_ext_or_endash(c: char) -> bool {
+    matches!(c as u32, 0x00c0..=0x024f | 0x2013)
+}
+
 // 连续异常串: 4 个以上非常见字符 (非中文/拉丁数字空白/标点) 视为乱码噪声, 返回各串总长
 fn 乱码串总长(text: &str) -> usize {
     let chars: Vec<char> = text.chars().collect();
@@ -56,6 +60,7 @@ fn 乱码串总长(text: &str) -> usize {
         let c = if i < n { chars[i] } else { '\n' }; // 边界用普通字符收尾
         let allowed = is_cjk(c)
             || c.is_ascii_alphanumeric()
+            || is_latin_ext_or_endash(c)
             || c.is_whitespace()
             || is_标点(c);
         if !allowed {
@@ -113,7 +118,7 @@ fn 统计(text: &str) -> 统计 {
 
 fn 取round(x: f64, d: i32) -> f64 {
     let m = 10f64.powi(d);
-    (x * m).round() / m
+    (x * m).round_ties_even() / m
 }
 
 fn 评分长度(s: &统计) -> f64 {

@@ -876,6 +876,9 @@ class NovelSpider:
         # close() 靠这份列表统一 quit 回收 (配合 _waf_drivers_lock)
         self._waf_drivers_lock = threading.Lock()
         self._waf_all_drivers = []
+        self._waf_js_lock = threading.Lock()
+        self._spa_tls_lock = threading.Lock()
+        self._spa_tls = threading.local()
         # 并发章节状态隔离: 以下四项原为实例属性, 多 worker 并发时互相踩踏
         # (指纹被清→重复正文/误判截断; datafile HTML 串章)。改为线程本地存储,
         # 每个抓取线程独立一份 (经属性读写, 调用点零改动)
@@ -1111,9 +1114,7 @@ class NovelSpider:
 
         # 验证码解决后, 用同一driver访问目标URL
         visible_driver.get(url)
-        WebDriverWait(visible_driver, 20).until(
-            EC.presence_of_element_located((By.TAG_NAME, 'body'))
-        )
+        _wait_driver_body(visible_driver)
         time.sleep(2)
         page_source = visible_driver.page_source
         _log.info(f"[WAF驱动] 验证码解决后页面长度: {len(page_source)} 字符")
@@ -1312,16 +1313,25 @@ class NovelSpider:
 
             # 2. WAF JS 动态令牌挑战 (401 @wafjs 或 HTTP 200 /_guard/auto.js JS 盾)
             if _is_waf_js_challenge(response):
-                if not hasattr(self, '_waf_js_last_try'):
-                    self._waf_js_last_try = 0.0
-                _now_t = time.time()
-                if _now_t - self._waf_js_last_try > 30:
-                    self._waf_js_last_try = _now_t
+                _js_lock = getattr(self, '_waf_js_lock', None)
+                if _js_lock is None:
+                    _js_lock = threading.Lock()
+                    self._waf_js_lock = _js_lock
+                _should_solve = False
+                with _js_lock:
+                    if not hasattr(self, '_waf_js_last_try'):
+                        self._waf_js_last_try = 0.0
+                    _now_t = time.time()
+                    if _now_t - self._waf_js_last_try > 30:
+                        self._waf_js_last_try = _now_t
+                        _should_solve = True
+                if _should_solve:
                     try:
                         _log.info("[反爬检测] 命中 WAF JS 挑战页, 用浏览器渲染获取令牌 cookie...")
                         _任务事件.发布('反爬', 机制='waf_js_challenge')   # U19 结构化事件
                         if self._solve_waf_js_challenge(url):
-                            self._waf_js_last_try = 0.0
+                            with _js_lock:
+                                self._waf_js_last_try = 0.0
                             # 令牌 cookie 绑定浏览器 UA, 重试时用同步后的 UA
                             hdrs2 = dict(headers or {})
                             hdrs2['User-Agent'] = self._fixed_ua
@@ -1538,21 +1548,27 @@ class NovelSpider:
                     if ua:
                         self._fixed_ua = ua
                         self.session.headers['User-Agent'] = ua
+                        if getattr(self, '_main_session', None) is not None and self._main_session is not self.session:
+                            self._main_session.headers['User-Agent'] = ua
                 except Exception as e:
                     _log.debug(f'裸 except 吞异常: {type(e).__name__}')
-                for c in cookies:
-                    if c.get('name') and c.get('value') is not None:
-                        try:
-                            self.session.cookies.set(
-                                c['name'], c['value'],
-                                domain=c.get('domain', ''),
-                                path=c.get('path', '/'),
-                            )
-                        except Exception:
+                _target_sessions = [self.session]
+                if getattr(self, '_main_session', None) is not None and self._main_session is not self.session:
+                    _target_sessions.append(self._main_session)
+                for _sess in _target_sessions:
+                    for c in cookies:
+                        if c.get('name') and c.get('value') is not None:
                             try:
-                                self.session.cookies.set(c['name'], c['value'])
-                            except Exception as e:
-                                _log.debug(f'裸 except 吞异常: {type(e).__name__}')
+                                _sess.cookies.set(
+                                    c['name'], c['value'],
+                                    domain=c.get('domain', ''),
+                                    path=c.get('path', '/'),
+                                )
+                            except Exception:
+                                try:
+                                    _sess.cookies.set(c['name'], c['value'])
+                                except Exception as e:
+                                    _log.debug(f'裸 except 吞异常: {type(e).__name__}')
                 if bypass_proxy and host:
                     direct_hosts.add(host)
                 _log.info(
@@ -1578,12 +1594,17 @@ class NovelSpider:
         return False
 
     def _get_spa_driver(self, bypass_proxy: bool = False):
-        """按线程复用 SPA 正文渲染无头浏览器，统一登记到 `_waf_all_drivers` 以便 close() 回收。"""
+        """按线程复用 SPA 正文渲染无头浏览器，并在线程内安全回收以避免 Playwright 跨线程 quit 泄漏。"""
         from browser_driver import create_driver
-        tls = getattr(self, '_spa_tls', None)
-        if tls is None:
-            tls = threading.local()
-            self._spa_tls = tls
+        _lock = getattr(self, '_spa_tls_lock', None)
+        if _lock is None:
+            _lock = threading.Lock()
+            self._spa_tls_lock = _lock
+        with _lock:
+            tls = getattr(self, '_spa_tls', None)
+            if tls is None:
+                tls = threading.local()
+                self._spa_tls = tls
         drv = getattr(tls, 'driver', None)
         cur_bypass = getattr(tls, 'bypass_proxy', None)
         if drv is not None and cur_bypass == bypass_proxy:
@@ -1592,17 +1613,9 @@ class NovelSpider:
                 return drv
             except Exception as e:
                 _log.debug(f'[SPA兜底] 复用驱动失效, 重建: {type(e).__name__}')
-                try:
-                    drv.quit()
-                except Exception as qe:
-                    _log.debug(f'裸 except 吞异常: {type(qe).__name__}')
-                tls.driver = None
+                self._关闭本线程SPA驱动()
         elif drv is not None:
-            try:
-                drv.quit()
-            except Exception as qe:
-                _log.debug(f'裸 except 吞异常: {type(qe).__name__}')
-            tls.driver = None
+            self._关闭本线程SPA驱动()
 
         try:
             drv = create_driver(engine='playwright', visible=False, timeout=18000, bypass_proxy=bypass_proxy)
@@ -1613,6 +1626,26 @@ class NovelSpider:
         tls.driver = drv
         tls.bypass_proxy = bypass_proxy
         return drv
+
+    def _关闭本线程SPA驱动(self):
+        """在创建 SPA Playwright 驱动的同一线程内显式 quit，防止跨线程调用导致进程泄漏。"""
+        tls = getattr(self, '_spa_tls', None)
+        if tls is None:
+            return
+        drv = getattr(tls, 'driver', None)
+        if drv is None:
+            return
+        tls.driver = None
+        tls.bypass_proxy = None
+        with self._waf_drivers_lock:
+            try:
+                self._waf_all_drivers.remove(drv)
+            except ValueError:
+                pass    # 刻意静默: 并发收尾时驱动可能已被主流程提前移出列表
+        try:
+            drv.quit()
+        except Exception as qe:
+            _log.debug(f'裸 except 吞异常: {type(qe).__name__}')
 
     def _playwright_render_chapter_content(self, chapter_url: str, max_wait: int = 8) -> str:
         """用无头 Playwright 渲染客户端 SPA (Next.js 等) 章节页并提取清洗正文。
@@ -2078,18 +2111,29 @@ class NovelSpider:
             page_urls = [effective_catalog_url]
 
             # 查找分页链接 (仅识别明确的"下一页"文本; "下章/下一章节"指向下一章, 会误判分页)
+            def _合法下一页href(link_tag) -> str:
+                if not link_tag:
+                    return ''
+                raw_href = (link_tag.get('href') or '').strip()
+                if not raw_href or raw_href.startswith('#') or raw_href.lower().startswith('javascript:'):
+                    return ''
+                return raw_href
+
             next_page_texts = ['下一页', '下一頁', '下一页>>', '>>']
             next_page_link = None
             for text in next_page_texts:
-                next_page_link = soup.find('a', string=lambda s: s and text in s)
+                for cand in soup.find_all('a', href=True, string=lambda s: s and text in s):
+                    if _合法下一页href(cand):
+                        next_page_link = cand
+                        break
                 if next_page_link:
                     break
 
             if next_page_link:
-                next_page_url = next_page_link.get('href')
-                if not next_page_url.startswith('http'):
+                next_page_url = _合法下一页href(next_page_link)
+                if next_page_url and not next_page_url.startswith('http'):
                     next_page_url = urljoin(effective_catalog_url, next_page_url)
-                if next_page_url not in page_urls:
+                if next_page_url and next_page_url not in page_urls:
                     page_urls.append(next_page_url)
 
                     # 继续查找下一页，最多查找30页 (长篇小说目录可能分页较多)
@@ -2098,12 +2142,17 @@ class NovelSpider:
                             next_soup = _分页取页(next_page_url)
                             next_page_link = None
                             for text in next_page_texts:
-                                next_page_link = next_soup.find('a', string=lambda s: s and text in s)
+                                for cand in next_soup.find_all('a', href=True, string=lambda s: s and text in s):
+                                    if _合法下一页href(cand):
+                                        next_page_link = cand
+                                        break
                                 if next_page_link:
                                     break
                             if not next_page_link:
                                 break
-                            next_page_url = next_page_link.get('href')
+                            next_page_url = _合法下一页href(next_page_link)
+                            if not next_page_url:
+                                break
                             if not next_page_url.startswith('http'):
                                 next_page_url = urljoin(effective_catalog_url, next_page_url)
                             if next_page_url not in page_urls:
@@ -2117,6 +2166,7 @@ class NovelSpider:
         
         # 遍历所有分页页面
         for _pidx, page_url in enumerate(page_urls):
+            page_start_len = len(chapters)
             _log.info(f"处理分页页面: {page_url}")
             # 优先复用本次探测已拉取的 soup (含 _预渲染HTML / 跳转后目录页 / 多页分页缓存)
             if page_url in prefetched_soups:
@@ -2356,7 +2406,7 @@ class NovelSpider:
                                     _正则拒 += 1
                                     continue
                                 # 过滤掉路径结尾的链接（可能是目录页）
-                                if href.endswith(novel_path):
+                                if novel_path and href.endswith(novel_path):
                                     continue
                                 # 过滤掉非章节链接（如排序链接）
                                 if '正序' in text or '倒序' in text or '切换' in text:
@@ -2366,8 +2416,8 @@ class NovelSpider:
 
                 # 跨路径前缀同书章节提取兜底 (例: 目录 /index/73/73830/ vs 章节 /read/73830/*.html,
                 # 或 目录 /bookpage/64804/ vs 章节 /volume/64804/*.html, 或扁平 /read/<章号>):
-                # 仅在既有选择器与前缀匹配均为 0 章时启用, 对现有可用站点零扰动
-                if not chapters:
+                # 按当前分页增量判断 (len(chapters) == page_start_len), 确保多页分页第 2 页起同样生效
+                if len(chapters) == page_start_len:
                     from 目录链接工具 import 智能提取同书章节链接 as _跨前缀提章
                     _rescued = _跨前缀提章(page_soup, page_url, self.base_url, 章节正则=章节正则)
                     if not _rescued and 章节正则:
@@ -2381,7 +2431,7 @@ class NovelSpider:
                 
                 # 对于siteO网站，尝试直接从文本中提取链接
                 # Wave 2 批次2: 是否启用"文本提链"由适配器决定 (体为通用提链逻辑)
-                if not chapters and _站点策略(catalog_url, '文本提链',
+                if len(chapters) == page_start_len and _站点策略(catalog_url, '文本提链',
                                              page_soup=page_soup) is True:
                     _log.info("尝试直接从文本中提取链接")
                     # 获取原始文本
@@ -5049,9 +5099,13 @@ class NovelSpider:
                     问题.append(f'疑似缺头: {标签名}从 {数字[0]} 开始, '
                                 f'缺第 1-{数字[0] - 1} {族名}')
             现有 = set(数字)
-            缺 = [n for n in range(数字[0], 数字[-1] + 1) if n not in 现有]
-            if 缺:
-                问题.append(f'{标签名}断号 {len(缺)} 处: 缺 {缺[:8]}')
+            跨度 = 数字[-1] - 数字[0]
+            if 跨度 <= 20000:
+                缺 = [n for n in range(数字[0], 数字[-1] + 1) if n not in 现有]
+                if 缺:
+                    问题.append(f'{标签名}断号 {len(缺)} 处: 缺 {缺[:8]}')
+            else:
+                问题.append(f'{标签名}编号跨度异常 ({数字[0]}~{数字[-1]}), 跳过逐号展开')
             # 重号 = 同一章号出现多次 → 典型"两份来源(或多本书)被合并写入"
             重复 = sorted({n for n in 号s if 号s.count(n) > 1})
             if 重复:
@@ -5217,7 +5271,8 @@ class NovelSpider:
                 content = self._fetch_with_qc(chap)
             return content
         finally:
-            # 复位本线程槽位: 线程池会复用线程, 避免后续误用已关闭的 Session
+            # 复位本线程槽位并回收本线程 Playwright SPA 驱动 (避免跨线程 quit 泄漏 Chromium)
+            self._关闭本线程SPA驱动()
             self.session = main_session
         # 线程级 Session 不再每章关闭, 统一由 close() 释放
 
@@ -5389,7 +5444,7 @@ class NovelSpider:
         if not 路径.is_file():
             return {}
 
-        原文 = 路径.read_text(encoding='utf-8')
+        原文 = 路径.read_text(encoding='utf-8-sig', errors='replace')
         文件头行 = []
         章节块 = []   # [(标题行(含 '## '), 正文原文)]
         当前 = None
@@ -5402,7 +5457,8 @@ class NovelSpider:
             else:
                 当前[1].append(行)
 
-        正文列表 = ['\n'.join(行s).strip() for _标题, 行s in 章节块]
+        # 保留段落前导全角缩进 (\u3000\u3000): 仅去掉块首尾换行, 不用 .strip() 误删全角空格
+        正文列表 = ['\n'.join(行s).strip('\r\n') for _标题, 行s in 章节块]
         from 内容清洗 import 跨章去噪 as _跨章去噪
         清洗后列表, 账单 = _跨章去噪(正文列表, 最小章数=6, 占比阈值=0.15,
                                     最小出现章数=3)
@@ -5411,15 +5467,22 @@ class NovelSpider:
         if not (账单.get('累计剥离段数', 0) or 0) > 0:
             return 账单
 
-        头部文本 = '\n'.join(文件头行).strip('\n')
+        头部文本 = '\n'.join(文件头行).strip('\r\n')
         块列表 = [头部文本] if 头部文本.strip() else []
         for (标题行, _), 新正文 in zip(章节块, 清洗后列表):
-            块列表.append(f'{标题行}\n\n{str(新正文).strip()}')
-        新全文 = '\n\n'.join(块列表).rstrip('\n') + '\n'
+            块列表.append(f'{标题行}\n\n{str(新正文).strip(chr(13) + chr(10))}')
+        新全文 = '\n\n'.join(块列表).rstrip('\r\n') + '\n'
 
-        tmp = 路径.with_name(路径.name + '.tmp')
-        tmp.write_text(新全文, encoding='utf-8')
-        os.replace(tmp, 路径)
+        tmp = 路径.with_name(f'{路径.name}.{os.getpid()}.{threading.get_ident()}.tmp')
+        try:
+            tmp.write_text(新全文, encoding='utf-8')
+            os.replace(tmp, 路径)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError as _ue:
+                _log.debug(f'裸 except 吞异常: {type(_ue).__name__}')
+            raise
         _log.info(f"[跨章去噪] 成品去噪回写完成: 累计剥离 {账单.get('累计剥离段数', 0)} 段 "
                   f"(命中模板 {账单.get('命中模板数', 0)} 个)")
         return 账单
@@ -5686,9 +5749,12 @@ class NovelSpider:
                     取名 = f"未识别书名_{标识}"
                     _log.info(f"⚠️ 书名未识别, 输出文件名回退为: {取名}.txt")
             safe_title = re.sub(r'[<>:"/\\|?*]', '_', 取名)
-            safe_title = re.sub(r'_+', '_', safe_title).strip('_')
+            safe_title = re.sub(r'_+', '_', safe_title).strip('_. ')
             if len(safe_title) > 80:
-                safe_title = safe_title[:80]
+                safe_title = safe_title[:80].rstrip('. ')
+            # Windows 保留设备名保护 (CON/PRN/AUX/NUL/COM1..9/LPT1..9 不可作文件名)
+            if re.fullmatch(r'(?i)(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?', safe_title):
+                safe_title = '_' + safe_title
             if not safe_title:
                 safe_title = '未命名'
                 _log.info("⚠️ 书名与 URL 都生成不出文件名, 回退为「未命名」")
@@ -5977,8 +6043,10 @@ class NovelSpider:
                                 _log.info("\n⚠️ 停止信号, 不再提交新章节")
                                 break
                             try:
+                                _chap_item = dict(chapters[i])
+                                _chap_item.setdefault('index', i + 1)
                                 futures[i] = pool.submit(_ctx_mod.copy_context().run,
-                                                         worker, chapters[i], stop_event)
+                                                         worker, _chap_item, stop_event)
                             except RuntimeError as e:
                                 # 解释器正在关闭 (如 GUI 关闭时有任务在跑):
                                 # 线程池已不可用, 记录进度并优雅退出而非崩溃
@@ -6103,7 +6171,9 @@ class NovelSpider:
                         _任务事件.发布('进度', 当前=i + 1, 总数=total)   # U19 结构化事件
                         _spd = getattr(self, '_speed_ctrl', None)
                         _t0 = time.perf_counter() if _spd is not None else 0.0
-                        content = self._fetch_with_retry(chap)
+                        _chap_item = dict(chap)
+                        _chap_item.setdefault('index', i + 1)
+                        content = self._fetch_with_retry(_chap_item)
                         if _spd is not None:
                             _spd.record_chapter(bool(content),
                                                 time.perf_counter() - _t0)

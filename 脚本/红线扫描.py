@@ -172,11 +172,14 @@ def _相对(路径: Path, 根: Path) -> str:
 def _扫文件(路径: Path, 本地词: list, 根: Path) -> list:
     命 = []
     名 = 路径.name
+    相对规范 = _相对(路径, 根).replace('\\', '/')
     # ① 文件级红线 (含"文件名形态": 质检报告只在**文件名**层面查,
-    #    内容里出现该字符串是脚本自身文档/模式的正常情况, 不算泄露)
-    for 禁 in _禁文件:
-        if 禁 in 名:
-            命.append((_相对(路径, 根), '禁文件', 禁))
+    #    内容里出现该字符串是脚本自身文档/模式的正常情况, 不算泄露;
+    #    配置/captcha_config.json 是受跟踪的公开默认模板, 豁免文件名拦截但仍扫正文)
+    if 相对规范 != '配置/captcha_config.json':
+        for 禁 in _禁文件:
+            if 禁 in 名:
+                命.append((_相对(路径, 根), '禁文件', 禁))
     if 名.endswith('.txt.质检报告.txt'):
         命.append((_相对(路径, 根), '质检报告文件', 名[:40]))
     if 命:
@@ -235,8 +238,10 @@ def 扫描(目标: list, 本地词: list) -> tuple:
     return 命, 数
 
 
-# CI/默认扫描范围: 公开侧全部
-_公开范围 = ['源码', '前端', '测试', '脚本', '文档', 'CHANGELOG.md', 'README.md',
+# CI/默认扫描范围: 公开侧全部 (含插件/站点适配模板/配置模板/启动脚本/AGENTS)
+_公开范围 = ['源码', '前端', '插件', '站点适配', '配置', '测试', '脚本', '文档',
+             'CHANGELOG.md', 'README.md', 'AGENTS.md',
+             '启动GUI.bat', '启动爬虫.bat', '启动现代界面.bat', '启动远控.bat',
              '.github', 'rust_core_poc', 'requirements.txt', 'requirements-lock.txt']
 
 

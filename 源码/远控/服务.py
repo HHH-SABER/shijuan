@@ -229,6 +229,7 @@ _server = None          # 内嵌 uvicorn.Server 实例 (供开关优雅停机)
 _server_thread = None
 _active_host: str = ""
 _active_port: int = 0
+_停机事件 = threading.Event()
 
 
 def 后台启动(host: str = None, port: int = None, force: bool = False):
@@ -247,6 +248,7 @@ def 后台启动(host: str = None, port: int = None, force: bool = False):
         return None
     if 运行中():
         return None
+    _停机事件.clear()
     _host = host or cfg.get("绑定", "0.0.0.0")
     _port = int(port or cfg.get("端口", 8760))
     try:
@@ -282,8 +284,9 @@ def 当前运行端点() -> tuple:
 
 
 def 停止后台() -> None:
-    """优雅停止内嵌远控 (should_exit 触发 uvicorn 收尾, 线程自然退出)"""
+    """优雅停止内嵌远控 (置停机事件打断 SSE 流 + should_exit 触发 uvicorn 收尾)"""
     global _server, _server_thread
+    _停机事件.set()
     srv = _server
     _server = None
     if srv is not None:
@@ -538,18 +541,24 @@ def _漫画目录表() -> dict:
 
 
 def _扫漫画目录() -> list:
-    """扫 默认与自定义输出目录/漫画/* → [{id, 标题, 品类, 话数, 页数, 大小, 修改时间, 可追更, ...}]"""
+    """扫 默认与自定义输出目录/漫画/* (及自定义目录下的漫画目录) → [{id, 标题, 品类, ...}]"""
     roots = _额外扫描根目录(get_default_output_dir())
     import 漫画导出
     映射 = _漫画目录表()
     items = []
     seen_dirs = set()
+    scan_parents = []
     for base_dir in roots:
-        manga_root = Path(base_dir) / "漫画"
-        if not manga_root.is_dir():
-            continue
+        bp = Path(base_dir)
+        manga_sub = bp / "漫画"
+        if manga_sub.is_dir():
+            scan_parents.append(manga_sub)
+        if bp.is_dir():
+            scan_parents.append(bp)
+    for manga_root in scan_parents:
         try:
-            dirs = sorted((d for d in manga_root.iterdir() if d.is_dir()),
+            dirs = sorted((d for d in manga_root.iterdir()
+                           if d.is_dir() and d.name not in ("漫画", "_已去重")),
                           key=lambda p: p.name)
         except OSError:
             continue
@@ -618,10 +627,11 @@ _漫画图MIME = {
 def _按id查书(book_id: str) -> Optional[dict]:
     for item in _扫结果目录():
         if item["id"] == book_id:
-            标题表 = _书架标题映射()
-            真名 = 标题表.get(item["文件"])
-            if 真名:
-                item["标题"] = 真名
+            元信息 = _书架元信息映射()
+            abs_key = os.path.normcase(os.path.abspath(item["路径"]))
+            meta = 元信息["按路径"].get(abs_key) or 元信息["按文件名"].get(item["文件"]) or {}
+            if meta.get("标题"):
+                item["标题"] = meta["标题"]
             return item
     return None
 
@@ -636,12 +646,20 @@ def _确保epub(item: dict) -> str:
         src_url = ""
         try:
             from 书架 import 列出 as _书架列出
+            abs_txt = os.path.normcase(os.path.abspath(txt))
             base_name = os.path.basename(txt)
+            fallback_url = ""
             for b in _书架列出(品类="小说"):
                 out = (b.get("输出文件") or "").strip()
-                if out and os.path.basename(out) == base_name:
+                if not out:
+                    continue
+                if os.path.normcase(os.path.abspath(out)) == abs_txt:
                     src_url = (b.get("目录URL") or "").strip()
                     break
+                if not fallback_url and os.path.basename(out) == base_name:
+                    fallback_url = (b.get("目录URL") or "").strip()
+            if not src_url:
+                src_url = fallback_url
         except Exception as _e:
             _dbg("远控服务", f'反查EPUB来源URL失败(忽略): {type(_e).__name__}: {_e}')
         if not epub_exporter.txt_to_epub(txt, title=item["标题"], source_url=src_url):
@@ -788,13 +806,14 @@ def 创建任务(body: dict, request: Request, k: Optional[str] = None,
             raise HTTPException(status_code=400, detail="delay 范围须在 0~60 秒")
         extra_kw["delay"] = dval
     if "output_dir" in body and body["output_dir"]:
-        客户端 = str(getattr(getattr(request, "client", None), "host", "") or "")
-        if 客户端 not in ("127.0.0.1", "::1", "testclient", "localhost"):
+        from .安全中间件 import 是否真实本机请求
+        if not 是否真实本机请求(request):
             raise HTTPException(status_code=403, detail="仅本机允许自定义 output_dir")
         if not isinstance(body["output_dir"], str):
             raise HTTPException(status_code=400, detail="output_dir 须为字符串")
         out_val = body["output_dir"].strip()
-        if "://" in out_val or (out_val and os.path.isfile(out_val)):
+        if ("://" in out_val or out_val.startswith("\\\\") or out_val.startswith("//")
+                or (out_val and os.path.isfile(out_val))):
             raise HTTPException(status_code=400, detail="output_dir 须为合法的本地目录路径")
         if out_val:
             extra_kw["output_dir"] = out_val
@@ -890,7 +909,7 @@ def 停止任务(task_id: str, k: Optional[str] = None,
 def 重试任务(task_id: str, body: Optional[dict] = None,
          k: Optional[str] = None,
          authorization: Optional[str] = Header(default=None)):
-    """对非运行态任务一键发起断点续传重试。"""
+    """对非运行态任务一键发起断点续传重试 (校验 URL 与模式, 保留原任务参数)。"""
     _要求鉴权(k, authorization)
     mgr = _任务管理器()
     task = mgr.get_task(task_id)
@@ -898,21 +917,56 @@ def 重试任务(task_id: str, body: Optional[dict] = None,
         raise HTTPException(status_code=404, detail="任务不存在")
     if task.status in ("running", "pending"):
         raise HTTPException(status_code=409, detail="任务正在运行中，不能重试")
+    try:
+        from 爬虫 import validate_public_url
+        validate_public_url(task.url)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=f"URL 校验失败: {e}")
     payload = body if isinstance(body, dict) else {}
     品类 = getattr(task, "品类", "小说")
+    _orig_mode = getattr(task, "mode", None)
+    _default_mode = _orig_mode if (isinstance(_orig_mode, str) and _orig_mode in ("full", "test", "range", "segmented")) else "full"
+    raw_mode = str(payload.get("mode", _default_mode) or _default_mode)
+    if raw_mode not in ("full", "test", "range", "segmented"):
+        raise HTTPException(status_code=400, detail="mode 仅支持 full/test/range/segmented")
+    if 品类 == "漫画":
+        raw_mode = "full"
     retry_kw = {}
-    if getattr(task, "output_dir", None):
-        retry_kw["output_dir"] = task.output_dir
+    _out_dir = getattr(task, "output_dir", None)
+    if isinstance(_out_dir, str) and _out_dir:
+        retry_kw["output_dir"] = _out_dir
+    _cr = getattr(task, "chapter_range", None)
+    if isinstance(_cr, (list, tuple)) and len(_cr) == 2 and raw_mode == "range":
+        retry_kw["chapter_range"] = tuple(_cr)
+    _kp = getattr(task, "品类参数", None)
+    if isinstance(_kp, dict) and _kp:
+        retry_kw["品类参数"] = dict(_kp)
+    _th = getattr(task, "threads", None)
+    if type(_th) is int:
+        retry_kw["threads"] = _th
+    _dl = getattr(task, "delay", None)
+    if isinstance(_dl, (int, float)) and not isinstance(_dl, bool):
+        retry_kw["delay"] = _dl
+    _orig_epub = getattr(task, "export_epub", False)
+    _orig_inc = getattr(task, "incremental", False)
     new_id = mgr.create_task(
         url=task.url,
-        mode=str(payload.get("mode", "full") or "full"),
+        mode=raw_mode,
         resume=True,
-        export_epub=bool(payload.get("export_epub", False)) if 品类 != "漫画" else False,
+        export_epub=(bool(payload.get("export_epub", _orig_epub if isinstance(_orig_epub, bool) else False))
+                     if 品类 != "漫画" else False),
         unique_title=False if 品类 != "漫画" else True,
-        incremental=bool(payload.get("incremental", False)),
+        incremental=bool(payload.get("incremental", _orig_inc if isinstance(_orig_inc, bool) else False)),
         品类=品类,
         **retry_kw,
     )
+    try:
+        nt = mgr.get_task(new_id)
+        _src = getattr(task, "来源", "")
+        if nt is not None and isinstance(_src, str) and _src:
+            nt.来源 = _src
+    except Exception as _e:
+        _dbg("远控服务", f'继承重试任务来源失败: {type(_e).__name__}: {_e}')
     _事件总线.发布("task_retried", {"old_task_id": task_id, "task_id": new_id})
     return {"ok": True, "task_id": new_id}
 
@@ -962,6 +1016,8 @@ async def 任务日志流(task_id: str, after: int = 0, epoch: Optional[str] = N
         last_keepalive = time.monotonic()
         try:
             for _ in range(6000):     # 最长 ~1h, 防僵尸流
+                if _停机事件.is_set():
+                    return
                 from gui_components.task_manager import snapshot_task_logs
                 snapshot = snapshot_task_logs(task, pos)
                 if current_epoch is not None and current_epoch != snapshot["epoch"]:
@@ -1106,11 +1162,13 @@ async def _终态监视():
 
 @app.on_event("startup")
 async def _启动监视器():
+    _停机事件.clear()
     app.state.终态监视 = asyncio.create_task(_终态监视())
 
 
 @app.on_event("shutdown")
 async def _停止监视器():
+    _停机事件.set()
     task = getattr(app.state, "终态监视", None)
     if task is not None:
         task.cancel()
@@ -1123,7 +1181,7 @@ async def _停止监视器():
 
 
 def _恢复中断任务():
-    """只读恢复 (关键变更 6): 服务启动后首次查询时, 扫 抓取结果/*.checkpoint.json,
+    """只读恢复 (关键变更 6): 服务启动后首次查询时, 扫默认及自定义输出目录 *.checkpoint.json,
     把上次被中断的任务重建为 interrupted 展示项。续传 = 对其 url 以
     resume=True + unique_title=False 重新发任务 (断点续传语义自动接管)。"""
     global _已扫中断
@@ -1131,50 +1189,49 @@ def _恢复中断任务():
         return
     _已扫中断 = True
     mgr = _任务管理器()
-    out_dir = get_default_output_dir()
-    try:
-        names = os.listdir(out_dir)
-    except OSError:
-        return
     from gui_components.task_manager import TaskInfo
-    for name in names:
-        if not name.endswith(".checkpoint.json"):
-            continue
-        path = os.path.join(out_dir, name)
+    for out_dir in _额外扫描根目录(get_default_output_dir()):
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                ck = json.load(f)
-        except (OSError, ValueError):
+            names = os.listdir(out_dir)
+        except OSError:
             continue
-        if not isinstance(ck, dict) or not ck.get("catalog_url"):
-            continue
-        tid = "resume_" + hashlib.md5(path.encode("utf-8")).hexdigest()[:8]
-        if tid in mgr.tasks:
-            continue
-        # 去重 (2026-09-29 任务历史持久化): 同 URL 的 interrupted 项可能已由
-        # 任务历史恢复进表, checkpoint 扫描不再注入第二条
-        with mgr._lock:
-            已有同URL = any(
-                existing.url == ck["catalog_url"]
-                and existing.status in ("running", "interrupted", "pending")
-                for existing in mgr.tasks.values())
-        if 已有同URL:
-            continue
-        try:
-            completed = int(ck.get("completed", 0) or 0)
-            total = int(ck.get("total", 0) or 0)
-            if completed < 0 or total < completed or not isinstance(ck["catalog_url"], str):
+        for name in names:
+            if not name.endswith(".checkpoint.json"):
                 continue
-        except (ValueError, TypeError, OverflowError):
-            _dbg("远控服务", f"检查点字段异常，跳过: {name}")
-            continue
-        t = TaskInfo(task_id=tid, url=ck["catalog_url"],
-                     title=os.path.splitext(name[:-len(".checkpoint.json")])[0],
-                     status="interrupted",
-                     progress_current=completed,
-                     progress_total=total)
-        with mgr._lock:
-            mgr.tasks[tid] = t
+            path = os.path.join(out_dir, name)
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    ck = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(ck, dict) or not ck.get("catalog_url"):
+                continue
+            tid = "resume_" + hashlib.md5(path.encode("utf-8")).hexdigest()[:8]
+            if tid in mgr.tasks:
+                continue
+            with mgr._lock:
+                已有同URL = any(
+                    existing.url == ck["catalog_url"]
+                    and existing.status in ("running", "interrupted", "pending")
+                    for existing in mgr.tasks.values())
+            if 已有同URL:
+                continue
+            try:
+                completed = int(ck.get("completed", 0) or 0)
+                total = int(ck.get("total", 0) or 0)
+                if completed < 0 or total < completed or not isinstance(ck["catalog_url"], str):
+                    continue
+            except (ValueError, TypeError, OverflowError):
+                _dbg("远控服务", f"检查点字段异常，跳过: {name}")
+                continue
+            t = TaskInfo(task_id=tid, url=ck["catalog_url"],
+                         title=os.path.splitext(name[:-len(".checkpoint.json")])[0],
+                         status="interrupted",
+                         progress_current=completed,
+                         progress_total=total,
+                         output_dir=out_dir)
+            with mgr._lock:
+                mgr.tasks[tid] = t
 
 
 def _删除展示任务(task_id: str, delete_file: bool = False) -> bool:
@@ -1251,6 +1308,7 @@ def _写进度(book_id: str, chapter: int) -> None:
     from pathlib import Path as _Path
     进度文件 = _Path(get_state_root()) / "数据" / "阅读进度.json"
     with _进度锁:
+        进度文件.parent.mkdir(parents=True, exist_ok=True)
         data = {}
         try:
             with open(进度文件, "r", encoding="utf-8") as f:
@@ -1260,10 +1318,17 @@ def _写进度(book_id: str, chapter: int) -> None:
         except (OSError, ValueError) as _e:
             _dbg("远控服务", f'裸 except 吞异常: {type(_e).__name__}: {_e}')
         data[book_id] = max(0, int(chapter))
-        # 原子写 (范式同 爬取历史.py): tmp + os.replace, pathlib 字面段拼接
-        tmp = 进度文件.with_name(进度文件.name + ".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, 进度文件)
+        # 原子写 (范式同 爬取历史.py): tmp + os.replace, 带 pid+tid 避免冲突
+        tmp = 进度文件.with_name(f"{进度文件.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+        try:
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, 进度文件)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass    # 刻意静默: 阅读进度临时文件清理异常不掩盖原始写盘错误
+            raise
 
 
 @app.get("/api/v1/books/{book_id}/chapters")
@@ -1525,6 +1590,7 @@ def 追更漫画(manga_id: str, k: Optional[str] = None,
             t.来源 = "手机"
     except Exception as _e:
         _dbg("远控服务", f'标记来源失败: {type(_e).__name__}: {_e}')
+    _事件总线.发布("task_created", {"task_id": task_id, "url": url, "品类": "漫画"})
     return {"task_id": task_id}
 
 

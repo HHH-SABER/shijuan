@@ -917,14 +917,15 @@ def main(page: ft.Page):
         try:
             import asyncio   # 本文件惯例: asyncio 在函数内局部导入
             import 远控.服务 as _远控切
+            import 远控.配置 as _远控配
             if _远控切.运行中():
-                _远控切.设置启用(False)
+                _远控配.设置启用(False)
                 await asyncio.to_thread(_远控切.停止后台)
                 _更新远控外观(False)
                 app_log.info("远控", "远控已停用 (手机端将无法访问)")
                 page.show_dialog(提示条("远控已停用, 手机端将无法访问"))
             else:
-                _远控切.设置启用(True)
+                _远控配.设置启用(True)
                 _远控切.后台启动()
                 await asyncio.sleep(0.5)   # 留出线程绑定端口的时间再判定
                 ok = _远控切.运行中()
@@ -1108,7 +1109,7 @@ def main(page: ft.Page):
         except Exception as _e:
             app_log.debug("GUI", f'裸 except 吞异常: {type(_e).__name__}: {_e}')
         try:
-            app_log.close()
+            app_log.AppLogger().close()
         except Exception:
             pass  # 刻意静默: try 块本身在写日志, 再加日志会递归 (日志链路兜底)
     try:

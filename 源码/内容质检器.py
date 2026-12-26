@@ -132,8 +132,9 @@ class 内容质检器:
             return self._质检_英文(text, 章节标题)
 
         报告 = 质检报告(章节=章节标题 or '未命名章节')
-        # Rust 加速路径: 返回字段与纯 Python 完全一致; 异常/缺失时回退
-        if _RUST_质检可用:
+        # Rust 加速路径: 返回字段与纯 Python 完全一致; 异常/缺失时回退;
+        # 若含拉丁扩展字符/en-dash 且本机 .pyd 为旧编译产物则回退纯 Python 保零漂移
+        if _RUST_质检可用 and not re.search(r'[\u00c0-\u024f\u2013]', text or ''):
             try:
                 _rs = _rs_质检_full(text)
                 报告.得分 = _rs['得分']

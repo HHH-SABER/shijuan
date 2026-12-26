@@ -12,6 +12,8 @@ __pycache__/
 *.egg
 dist/
 build/
+/拾卷.exe
+.screenshots/
 # PyInstaller spec 是每次构建的再生成物 (build_exe.py 直接传参, 不用 spec)
 *.spec
 

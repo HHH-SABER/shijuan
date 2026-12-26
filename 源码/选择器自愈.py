@@ -233,13 +233,20 @@ def 记录建议(suggestion: dict):
             except Exception:
                 data = {}
             data[suggestion["域名"]] = suggestion
-        # 防膨胀: 最多保留 50 域 (超出时淘汰最旧置信度条目按插入序)
-        if len(data) > 50:
-            for k in list(data)[:len(data) - 50]:
-                data.pop(k, None)
-        tmp = p.with_name(p.name + f'.tmp.{os.getpid()}')
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
-        os.replace(tmp, p)
+            # 防膨胀: 最多保留 50 域 (超出时淘汰最旧置信度条目按插入序)
+            if len(data) > 50:
+                for k in list(data)[:len(data) - 50]:
+                    data.pop(k, None)
+            tmp = p.with_name(f'{p.name}.tmp.{os.getpid()}.{threading.get_ident()}')
+            try:
+                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
+                os.replace(tmp, p)
+            except OSError:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass    # 刻意静默: 建议临时文件清理异常不掩盖原始写盘错误
+                raise
 
 
 def 取待审建议(domain: str = None):

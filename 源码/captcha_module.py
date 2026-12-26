@@ -739,9 +739,12 @@ class ThirdPartyCaptchaHandler(CaptchaHandler):
         def _post(self, url, data):
             if not url:
                 raise RuntimeError("打码平台 API URL 未配置")
-            # 仅允许公网 http/https (防止请求内网地址)
-            if not url.startswith(('http://', 'https://')):
-                raise RuntimeError(f"打码平台 URL 协议非法: {url}")
+            # 仅允许公网 http/https (防 SSRF 请求内网地址)
+            try:
+                from sites_config import validate_public_url
+                validate_public_url(url)
+            except ValueError as e:
+                raise RuntimeError(f"打码平台 URL 不安全: {e}") from e
             resp = self._http.post(url, data=data, timeout=30)
             resp.raise_for_status()
             return resp.json()
@@ -1171,17 +1174,26 @@ class AvoidanceStrategy:
 
     # ---- Cookie 维持 ----
     def persist_cookies(self, session, tag=""):
-        """将会话 Cookie 持久化到本地文件, 下次运行恢复, 减少验证码重复触发。"""
+        """将会话 Cookie 原子持久化到本地文件, 下次运行恢复, 减少验证码重复触发。"""
         if not self._cookie_persist_dir:
             return None
+        tmp = None
         try:
             os.makedirs(self._cookie_persist_dir, exist_ok=True)
-            path = os.path.join(self._cookie_persist_dir, f'cookies{tag}.json')
+            safe_tag = re.sub(r'[<>:"/\\|?*]', '_', str(tag or ''))
+            path = Path(self._cookie_persist_dir) / f'cookies{safe_tag}.json'
             data = [{'name': c.name, 'value': c.value, 'domain': c.domain}
                     for c in session.cookies]
-            Path(path).write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
-            return path
+            tmp = path.with_name(f'{path.name}.tmp.{os.getpid()}.{threading.get_ident()}')
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+            os.replace(tmp, path)
+            return str(path)
         except Exception:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass    # 刻意静默: 临时 Cookie 文件清理失败不影响外层失败返回
             return None
 
     def restore_cookies(self, session, tag=""):

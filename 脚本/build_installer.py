@@ -24,6 +24,51 @@ from typing import List, Optional
 ROOT = Path(__file__).resolve().parent.parent
 INSTALLER_DIR = ROOT / "脚本" / "installer"
 VERSION_FILE = ROOT / "脚本" / "版本.json"
+MIN_INSTALLER_BYTES = 10 * 1024 * 1024
+
+_通用排除目录 = {"抓取结果", "__pycache__"}
+_通用排除文件 = {"网站清单.txt", "便携模式.flag", "installed.flag", "安装模式.flag"}
+_公开排除目录 = {"站点适配_本地"}
+_公开排除文件 = {"站点配置.json"}
+
+
+def _准备分级源目录(source_dir: Path, edition: str, stage_dir: Path) -> Path:
+    """按 edition ('public' | 'local') 用硬链接构造洁净暂存目录。
+
+    既保证 Inno 与 WiX v5 接收完全一致的输入树、杜绝 WiX v5 因不存在子目录触发 WIX8601 产空包，
+    又在公开版彻底剥离任意深度的 站点适配_本地 与 站点配置.json。
+    """
+    is_local = edition == "local"
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    skip_dirs = set(_通用排除目录) | (set() if is_local else _公开排除目录)
+    skip_files = set(_通用排除文件) | (set() if is_local else _公开排除文件)
+
+    src_root = source_dir.resolve()
+    for cur_root, dirs, files in os.walk(src_root):
+        dirs[:] = [
+            d for d in dirs
+            if d not in skip_dirs and not d.startswith("browser_profile_")
+        ]
+        rel = os.path.relpath(cur_root, src_root)
+        dst_dir = stage_dir if rel == "." else (stage_dir / rel)
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for fn in files:
+            if fn in skip_files or fn.endswith(".checkpoint.json"):
+                continue
+            src_f = Path(cur_root) / fn
+            dst_f = dst_dir / fn
+            try:
+                os.link(src_f, dst_f)
+            except OSError:
+                shutil.copy2(src_f, dst_f)
+
+    if not is_local:
+        for cur_root, dirs, files in os.walk(stage_dir):
+            if "站点适配_本地" in dirs or "站点配置.json" in files:
+                raise RuntimeError(f"公开版暂存目录仍存在私有文件: {cur_root}")
+    return stage_dir
 
 
 def 读取版本号(explicit: Optional[str] = None) -> str:
@@ -129,17 +174,39 @@ def 写SHA256(artifact: Path) -> Path:
     return sha_file
 
 
-def 构建Inno命令(iscc_exe: str, version: str, source_dir: Path, output_dir: Path) -> List[str]:
+def 构建Inno命令(
+    iscc_exe: str,
+    version: str,
+    source_dir: Path,
+    output_dir: Path,
+    edition: str = "public",
+) -> List[str]:
+    is_local = edition == "local"
+    suffix = "-local" if is_local else ""
+    extra_excludes = (
+        ""
+        if is_local
+        else r",站点适配_本地\*,_internal\站点适配_本地\*,站点配置.json,_internal\站点配置.json"
+    )
     return [
         iscc_exe,
         f"/DMyAppVersion={version}",
         f"/DSourceDir={source_dir.resolve()}",
         f"/DOutputDir={output_dir.resolve()}",
+        f"/DEditionSuffix={suffix}",
+        f"/DExtraExcludes={extra_excludes}",
         str((INSTALLER_DIR / "shijuan.iss").resolve()),
     ]
 
 
-def 构建WiX命令(wix_exe: str, version: str, source_dir: Path, output_msi: Path) -> List[str]:
+def 构建WiX命令(
+    wix_exe: str,
+    version: str,
+    source_dir: Path,
+    output_msi: Path,
+    edition: str = "public",
+) -> List[str]:
+    exclude_private = "0" if edition == "local" else "1"
     return [
         wix_exe,
         "build",
@@ -147,6 +214,7 @@ def 构建WiX命令(wix_exe: str, version: str, source_dir: Path, output_msi: Pa
         "-pdbtype", "none",
         "-d", f"Version={规范化MSI版本(version)}",
         "-d", f"SourceDir={source_dir.resolve()}",
+        "-d", f"ExcludePrivate={exclude_private}",
         "-o", str(output_msi.resolve()),
         str((INSTALLER_DIR / "shijuan.wxs").resolve()),
     ]
@@ -156,15 +224,17 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="构建拾卷 Windows 安装包 (Inno Setup / WiX MSI)")
     parser.add_argument("--target", choices=["inno", "msi", "all"], default="all",
                         help="要构建的安装包类型")
+    parser.add_argument("--edition", choices=["public", "local", "both"], default="public",
+                        help="发行形态: public(公开干净版, 默认) / local(含 站点适配_本地) / both(同时产出两版)")
     parser.add_argument("--version", default=None, help="指定版本号 (默认读取 脚本/版本.json)")
     parser.add_argument("--source-dir", default=str(ROOT / "dist" / "拾卷"),
                         help="PyInstaller --mode onedir 产物目录")
     parser.add_argument("--output-dir", default=str(ROOT / "dist" / "installers"),
                         help="安装包输出目录")
     parser.add_argument("--build-onedir", action="store_true",
-                        help="先调用 build_exe.py --mode onedir --no-bump 构建底层程序目录")
-    parser.add_argument("--ui", choices=["flet", "modern"], default="flet",
-                        help="配合 --build-onedir 使用的界面入口")
+                        help="先调用 build_exe.py --mode onedir --no-bump --no-sync-docs 构建底层程序目录")
+    parser.add_argument("--ui", choices=["flet", "modern"], default="modern",
+                        help="配合 --build-onedir 使用的界面入口 (默认 modern)")
     args = parser.parse_args(argv)
 
     version = 读取版本号(args.version)
@@ -178,6 +248,7 @@ def main(argv=None) -> int:
             "--mode", "onedir",
             "--ui", args.ui,
             "--version", version,
+            "--no-sync-docs",
             "--skip-smoke",
         ]
         print("[STEP] 正在构建 onedir 底层产物:", " ".join(cmd))
@@ -188,41 +259,60 @@ def main(argv=None) -> int:
 
     if not (source_dir / "拾卷.exe").is_file():
         print(f"[ERROR] 未找到 onedir 产物: {source_dir / '拾卷.exe'}")
-        print("        请先运行: .runtime\\python314\\python.exe 脚本\\build_exe.py --mode onedir --no-bump")
+        print("        请先运行: .runtime\\python314\\python.exe 脚本\\build_exe.py --mode onedir --ui modern --no-bump --no-sync-docs")
         return 2
+
+    editions = ["public", "local"] if args.edition == "both" else [args.edition]
+    has_private = (source_dir / "站点适配_本地").is_dir()
+    if "local" in editions and not has_private:
+        print(f"[WARN] {source_dir / '站点适配_本地'} 不存在; local 版将与 public 版内容一致")
 
     output_dir.mkdir(parents=True, exist_ok=True)
     generated: List[Path] = []
 
-    if args.target in ("inno", "all"):
-        iscc = 查找ISCC()
-        if not iscc:
-            print("[ERROR] 未找到 Inno Setup 6 (ISCC.exe)。安装方式: winget install JRSoftware.InnoSetup")
-            return 3
-        cmd = 构建Inno命令(iscc, version, source_dir, output_dir)
-        print("[STEP] 编译 Inno Setup 安装包:", " ".join(cmd))
-        rc = subprocess.call(cmd, cwd=str(INSTALLER_DIR))
-        if rc != 0:
-            return rc
-        setup_exe = output_dir / f"shijuan-v{version}-x64-setup.exe"
-        if setup_exe.is_file():
-            写SHA256(setup_exe)
-            generated.append(setup_exe)
+    iscc = 查找ISCC() if args.target in ("inno", "all") else None
+    if args.target in ("inno", "all") and not iscc:
+        print("[ERROR] 未找到 Inno Setup 6/7 (ISCC.exe)。安装方式: winget install JRSoftware.InnoSetup")
+        return 3
 
-    if args.target in ("msi", "all"):
-        wix = 查找WiX()
-        if not wix:
-            print("[ERROR] 未找到 WiX Toolset CLI (wix)。安装方式: dotnet tool install --global wix")
-            return 4
-        msi_path = output_dir / f"shijuan-v{version}-x64.msi"
-        cmd = 构建WiX命令(wix, version, source_dir, msi_path)
-        print("[STEP] 编译 WiX MSI 安装包:", " ".join(cmd))
-        rc = subprocess.call(cmd, cwd=str(INSTALLER_DIR))
-        if rc != 0:
-            return rc
-        if msi_path.is_file():
-            写SHA256(msi_path)
-            generated.append(msi_path)
+    wix = 查找WiX() if args.target in ("msi", "all") else None
+    if args.target in ("msi", "all") and not wix:
+        print("[ERROR] 未找到 WiX Toolset CLI (wix)。安装方式: dotnet tool install --global wix")
+        return 4
+
+    for ed in editions:
+        suffix = "-local" if ed == "local" else ""
+        label = "本机全功能版 (含站点适配_本地)" if ed == "local" else "公开干净版 (不含私有适配器)"
+        stage_dir = output_dir / f".stage_{ed}_{os.getpid()}"
+        try:
+            _准备分级源目录(source_dir, ed, stage_dir)
+            if iscc:
+                cmd = 构建Inno命令(iscc, version, stage_dir, output_dir, edition=ed)
+                print(f"[STEP] 编译 Inno Setup 安装包 [{label}]:", " ".join(cmd))
+                rc = subprocess.call(cmd, cwd=str(INSTALLER_DIR))
+                if rc != 0:
+                    return rc
+                setup_exe = output_dir / f"shijuan-v{version}-x64{suffix}-setup.exe"
+                if not setup_exe.is_file() or setup_exe.stat().st_size < MIN_INSTALLER_BYTES:
+                    print(f"[ERROR] Inno 安装包体积异常 (< 10 MB): {setup_exe}")
+                    return 5
+                写SHA256(setup_exe)
+                generated.append(setup_exe)
+
+            if wix:
+                msi_path = output_dir / f"shijuan-v{version}-x64{suffix}.msi"
+                cmd = 构建WiX命令(wix, version, stage_dir, msi_path, edition=ed)
+                print(f"[STEP] 编译 WiX MSI 安装包 [{label}]:", " ".join(cmd))
+                rc = subprocess.call(cmd, cwd=str(INSTALLER_DIR))
+                if rc != 0:
+                    return rc
+                if not msi_path.is_file() or msi_path.stat().st_size < MIN_INSTALLER_BYTES:
+                    print(f"[ERROR] WiX MSI 体积异常 (< 10 MB，疑似文件收集被跳过): {msi_path}")
+                    return 6
+                写SHA256(msi_path)
+                generated.append(msi_path)
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
     print("[OK] 安装包构建完成:")
     for item in generated:

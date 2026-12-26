@@ -123,7 +123,6 @@ _ALPHA_WHITELIST = frozenset({
 _TONE_MAP = str.maketrans('āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜ',
                           'aaaaeeeeiiiioooouuuuvvvv')
 
-@staticmethod
 def _is_pinyin_noise(s: str) -> bool:
     """纯小写字母段是否为"拼音替代串": 可被完整切分为合法音节序列,
     且至少含一个长度>=2 的音节 (排除 a/e/o 纯单字母堆叠的误伤)。"""
@@ -146,7 +145,6 @@ def _is_pinyin_noise(s: str) -> bool:
                 break
     return ok[n][0] and ok[n][1]
 
-@staticmethod
 def _clean_pinyin_and_noise(content: str) -> str:
     """过滤拼音替代串与无意义字符 (P-内容质量)。
 
@@ -1118,15 +1116,17 @@ def 跨章去噪(章节正文列表, 最小章数: int = 6, 占比阈值: float 
     累计剥离 = 0
     输出 = []
     for raw in 原文本列表:
-        paras = _拆章段落(raw)
+        # 保留每段原有的前导全角缩进 (\u3000\u3000)，仅用 strip() 版本做指纹匹配
+        raw_paras = [p.rstrip() for p in re.split(r'\n+', str(raw or '')) if p.strip()]
         kept = []
         本章删 = 0
-        for 段 in paras:
-            fp = _规范化噪声指纹(段)
-            if fp and fp in 模板表 and _是噪声候选段(段):
+        for 原段 in raw_paras:
+            净段 = 原段.strip()
+            fp = _规范化噪声指纹(净段)
+            if fp and fp in 模板表 and _是噪声候选段(净段):
                 本章删 += 1
             else:
-                kept.append(段)
+                kept.append(原段)
         if 本章删:
             累计剥离 += 本章删
             输出.append('\n\n'.join(kept))

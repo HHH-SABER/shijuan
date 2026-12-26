@@ -64,7 +64,8 @@ def 取配置() -> dict:
         p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                          '数据', 'LLM质检配置.json')
     try:
-        磁盘 = json.loads(open(p, encoding='utf-8').read())
+        with open(p, 'r', encoding='utf-8') as f:
+            磁盘 = json.load(f)
         if isinstance(磁盘, dict):
             cfg.update({k: v for k, v in 磁盘.items() if k in _缺省})
     except Exception:

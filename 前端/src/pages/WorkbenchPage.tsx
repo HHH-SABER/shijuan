@@ -35,8 +35,19 @@ interface WorkbenchPageProps {
     书库数量: number
   }
   overview: any
+  motionEnabled?: boolean
   onRefresh: () => void
   notify: (msg: string, tone?: 'ok' | 'err') => void
+}
+
+function normalizeLogEntry(item: any): string {
+  if (typeof item === 'string') return item
+  if (item && typeof item === 'object') {
+    const timePart = item.time ? `[${String(item.time)}]` : ''
+    const msgPart = item.msg != null ? String(item.msg) : ''
+    return [timePart, msgPart].filter(Boolean).join(' ')
+  }
+  return item != null ? String(item) : ''
 }
 
 export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
@@ -44,6 +55,7 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
   tasks,
   stats,
   overview,
+  motionEnabled = true,
   onRefresh,
   notify,
 }) => {
@@ -53,11 +65,14 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
   const [url, setUrl] = useState('')
   const [kind, setKind] = useState<'小说' | '漫画'>('小说')
   const [mode, setMode] = useState<'full' | 'segmented' | 'range' | 'test'>('full')
-  const [exportEpub, setExportEpub] = useState(false)
+  const [exportEpub, setExportEpub] = useState<boolean>(() => Boolean(overview?.偏好?.默认导出EPUB))
   const [incremental, setIncremental] = useState(false)
   const [showAdv, setShowAdv] = useState(false)
-  const [threads, setThreads] = useState(4)
-  const [delay, setDelay] = useState(0.5)
+  const [threads, setThreads] = useState<number>(() => Number(overview?.偏好?.默认线程) || 4)
+  const [delay, setDelay] = useState<number>(() =>
+    overview?.偏好?.默认延迟 != null ? Number(overview.偏好.默认延迟) : 0.5,
+  )
+  const [prefsTouched, setPrefsTouched] = useState(false)
   const [rangeStart, setRangeStart] = useState(1)
   const [rangeEnd, setRangeEnd] = useState(50)
   const [outputDir, setOutputDir] = useState(defaultSavedDir)
@@ -66,12 +81,20 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
   const [savingDefaultDir, setSavingDefaultDir] = useState(false)
   const [submitting, setSubmitting] = useState(false)
 
-  // Sync default output directory from overview before user customizes it
+  // Sync default output directory & default crawl prefs from overview before user modifies them
   useEffect(() => {
     if (!dirDirty && defaultSavedDir) {
       setOutputDir(defaultSavedDir)
     }
   }, [defaultSavedDir, dirDirty])
+
+  useEffect(() => {
+    if (prefsTouched || !overview?.偏好) return
+    const p = overview.偏好
+    if (typeof p.默认线程 === 'number' && p.默认线程 >= 1) setThreads(p.默认线程)
+    if (typeof p.默认延迟 === 'number' && p.默认延迟 >= 0) setDelay(p.默认延迟)
+    if (typeof p.默认导出EPUB === 'boolean') setExportEpub(p.默认导出EPUB)
+  }, [overview, prefsTouched])
 
   // Task card right-click / action context menu state
   const [ctxMenu, setCtxMenu] = useState<{ task: TaskSnapshot; x: number; y: number } | null>(null)
@@ -79,25 +102,70 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
   // Live logs drawer state
   const [logTask, setLogTask] = useState<TaskSnapshot | null>(null)
   const [logLines, setLogLines] = useState<string[]>([])
+  const [logLoaded, setLogLoaded] = useState(false)
+  const [logError, setLogError] = useState(false)
+  const logBoxRef = useRef<HTMLDivElement | null>(null)
   const logEndRef = useRef<HTMLDivElement | null>(null)
+  const nearBottomRef = useRef(true)
 
   useEffect(() => {
     if (!logTask) {
       setLogLines([])
+      setLogLoaded(false)
+      setLogError(false)
       return
     }
     let closed = false
+    let lastEpoch: string | null = null
+    let lastTotal = 0
     setLogLines([])
-    const es = new EventSource(buildAuthedUrl(`/api/v1/tasks/${encodeURIComponent(logTask.id)}/logs/stream`))
+    setLogLoaded(false)
+    setLogError(false)
+    nearBottomRef.current = true
+
+    const taskId = logTask.id
+    // 先拉一次当前日志快照，保证即使 0 条日志也能立即离开"加载中…"状态
+    apiFetch(`/api/v1/tasks/${encodeURIComponent(taskId)}/logs?after=0`)
+      .then((snap) => {
+        if (closed) return
+        const entries = Array.isArray(snap?.entries) ? snap.entries.map(normalizeLogEntry) : []
+        lastEpoch = typeof snap?.epoch === 'string' ? snap.epoch : null
+        lastTotal = Number(snap?.total || entries.length)
+        setLogLines(entries.slice(-600))
+        setLogLoaded(true)
+      })
+      .catch(() => {
+        if (!closed) setLogLoaded(true)
+      })
+
+    const es = new EventSource(buildAuthedUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/logs/stream`))
+    es.onopen = () => {
+      if (!closed) setLogError(false)
+    }
+    es.onerror = () => {
+      if (!closed) setLogError(true)
+    }
     es.onmessage = (ev) => {
       if (closed) return
+      setLogError(false)
+      setLogLoaded(true)
       try {
         const snap = JSON.parse(ev.data)
-        if (snap.截断) {
-          setLogLines(snap.entries || [])
-        } else if (Array.isArray(snap.entries) && snap.entries.length) {
-          setLogLines((prev) => [...prev, ...snap.entries].slice(-600))
+        const incoming = Array.isArray(snap.entries) ? snap.entries.map(normalizeLogEntry) : []
+        const snapTotal = Number(snap.total || 0)
+        const snapEpoch = typeof snap.epoch === 'string' ? snap.epoch : null
+        const epochChanged = lastEpoch !== null && snapEpoch !== null && snapEpoch !== lastEpoch
+        if (snap.截断 || epochChanged || (snapTotal > 0 && snapTotal <= lastTotal && incoming.length > 0)) {
+          // 重连或截断时整批替换，避免重复叠加日志行
+          setLogLines(incoming.slice(-600))
+        } else if (incoming.length > 0) {
+          const dupOverlap = snapTotal > 0 && snapTotal === lastTotal
+          if (!dupOverlap) {
+            setLogLines((prev) => [...prev, ...incoming].slice(-600))
+          }
         }
+        if (snapEpoch !== null) lastEpoch = snapEpoch
+        if (snapTotal > 0) lastTotal = snapTotal
       } catch {
         // ignore parse error
       }
@@ -109,28 +177,33 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
   }, [logTask])
 
   useEffect(() => {
-    logEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [logLines])
+    if (!nearBottomRef.current) return
+    logEndRef.current?.scrollIntoView({ behavior: motionEnabled ? 'smooth' : 'auto' })
+  }, [logLines, motionEnabled])
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
     if (!url.trim()) return
     setSubmitting(true)
     try {
+      const safeStart = Math.max(1, Math.floor(Number.isFinite(rangeStart) ? rangeStart : 1))
+      const safeEnd = Math.max(safeStart, Math.floor(Number.isFinite(rangeEnd) ? rangeEnd : safeStart))
+      const safeThreads = Math.min(32, Math.max(1, Math.floor(Number.isFinite(threads) ? threads : 4)))
+      const safeDelay = Math.min(60, Math.max(0, Number.isFinite(delay) ? delay : 0))
       const payload: Record<string, any> = {
         url: url.trim(),
         kind,
         mode: kind === '漫画' ? 'full' : mode,
         export_epub: kind === '漫画' ? false : exportEpub,
         incremental,
-        source: '桌面',
+        source: isLocal ? '桌面' : '手机',
       }
       if (kind === '小说' && mode === 'range') {
-        payload.chapter_range = [Number(rangeStart) || 1, Math.max(Number(rangeStart) || 1, Number(rangeEnd) || 1)]
+        payload.chapter_range = [safeStart, safeEnd]
       }
       if (showAdv) {
-        payload.threads = Number(threads) || 4
-        payload.delay = Math.max(0, Number(delay) || 0)
+        payload.threads = safeThreads
+        payload.delay = safeDelay
       }
       if (isLocal && outputDir.trim()) {
         payload.output_dir = outputDir.trim()
@@ -417,7 +490,10 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
                 <input
                   type="checkbox"
                   checked={exportEpub}
-                  onChange={(e) => setExportEpub(e.target.checked)}
+                  onChange={(e) => {
+                    setExportEpub(e.target.checked)
+                    setPrefsTouched(true)
+                  }}
                   className="accent-[var(--accent)]"
                 />
                 <span>{t.workbench.exportEpub}</span>
@@ -558,7 +634,10 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
                         min={1}
                         max={32}
                         value={threads}
-                        onChange={(e) => setThreads(Number(e.target.value))}
+                        onChange={(e) => {
+                          setThreads(Number(e.target.value))
+                          setPrefsTouched(true)
+                        }}
                         className="w-full px-2.5 py-1.5 rounded-lg border"
                         style={{ background: 'var(--surface)', borderColor: 'var(--border-strong)' }}
                       />
@@ -571,7 +650,10 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
                         max={60}
                         step={0.1}
                         value={delay}
-                        onChange={(e) => setDelay(Number(e.target.value))}
+                        onChange={(e) => {
+                          setDelay(Number(e.target.value))
+                          setPrefsTouched(true)
+                        }}
                         className="w-full px-2.5 py-1.5 rounded-lg border"
                         style={{ background: 'var(--surface)', borderColor: 'var(--border-strong)' }}
                       />
@@ -630,7 +712,7 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
                           {t.status[task.状态] || task.状态}
                         </span>
                         <span className="text-xs px-2 py-0.5 rounded-md" style={{ background: 'var(--surface-2)', color: 'var(--muted)' }}>
-                          {task.品类}
+                          {task.品类 === '漫画' ? t.workbench.kindManga : t.workbench.kindNovel}
                         </span>
                         <h3 className="text-sm font-semibold truncate">{task.标题 || task.url}</h3>
                       </div>
@@ -773,14 +855,25 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
         onClose={() => setLogTask(null)}
         title={t.workbench.logsTitle}
         subtitle={logTask ? `${logTask.标题 || logTask.url} (${logTask.id})` : ''}
+        closeLabel={t.common.close}
         wide
       >
+        {logError && (
+          <div className="text-xs px-3 py-1.5 rounded-lg" style={{ background: 'var(--surface-2)', color: 'var(--warning)' }}>
+            {t.workbench.logStreamError}
+          </div>
+        )}
         <div
+          ref={logBoxRef}
+          onScroll={(e) => {
+            const el = e.currentTarget
+            nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+          }}
           className="rounded-xl p-3 font-mono text-xs leading-relaxed h-[54vh] overflow-y-auto whitespace-pre-wrap"
           style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
         >
           {logLines.length === 0 ? (
-            <span style={{ color: 'var(--muted)' }}>{t.common.loading}</span>
+            <span style={{ color: 'var(--muted)' }}>{logLoaded ? t.workbench.emptyLogs : t.common.loading}</span>
           ) : (
             logLines.map((ln, idx) => (
               <div

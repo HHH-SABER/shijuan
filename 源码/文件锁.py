@@ -49,9 +49,11 @@ def 写锁(数据路径: str, 超时秒: float = _等锁超时秒):
     """
     句柄 = None
     锁住 = False
+    拿到进程内锁 = False
     try:
         # ① 进程内先互斥 (同进程多线程: GUI 的 flush 与 worker 的记录)
-        if not _进程内锁.acquire(timeout=max(0.1, 超时秒)):
+        拿到进程内锁 = _进程内锁.acquire(timeout=max(0.1, 超时秒))
+        if not 拿到进程内锁:
             yield False          # 进程内都抢不到: 放行 (旧行为), 不卡任务
             return
         try:
@@ -99,10 +101,11 @@ def 写锁(数据路径: str, 超时秒: float = _等锁超时秒):
                 except OSError:
                     pass    # 刻意静默: 关句柄失败无副作用 (锁已释放/本就要退出), 记日志只会制造噪声
     finally:
-        try:
-            _进程内锁.release()
-        except RuntimeError:
-            pass    # 未 acquire 成功 (早退分支) 时 release 会抛, 忽略
+        if 拿到进程内锁:
+            try:
+                _进程内锁.release()
+            except RuntimeError:
+                pass    # 刻意静默: 仅在已持有锁时释放, 防并发超时线程误解他线程持有的锁
 
 
 def _自检():

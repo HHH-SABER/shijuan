@@ -175,6 +175,7 @@ def flush() -> int:
                 _计数.pop((域, 文本), None)
     p = Path(_待审文件())
     from 文件锁 import 写锁
+    变动 = 0
     with 写锁(str(p)):        # R03: 读-合并-写全程跨进程原子
         try:
             data = json.loads(p.read_text(encoding='utf-8'))
@@ -182,38 +183,44 @@ def flush() -> int:
                 data = {}
         except Exception:
             data = {}
-    变动 = 0
-    for 域, 词表 in 候选.items():
-        条目 = data.get(域)
-        if not isinstance(条目, dict):
-            条目 = {"词语": {}, "更新": ""}
-        词语 = 条目.setdefault("词语", {})
-        if not isinstance(词语, dict):
-            词语 = {}
-            条目["词语"] = 词语
-        for 文本, 次数, 类别, 末 in 词表:
-            旧 = 词语.get(文本)
-            if isinstance(旧, dict):
-                旧["次数"] = int(旧.get("次数", 0)) + 次数
-                旧["末见"] = 末
-                旧["类别"] = 类别 or 旧.get("类别", "")
-            else:
-                词语[文本] = {"次数": 次数, "类别": 类别,
-                            "首见": 末, "末见": 末}
-            变动 += 1
-        # 每域上限: 保留次数最多的 _每域上限 条
-        if len(词语) > _每域上限:
-            保留 = sorted(词语.items(), key=lambda kv: -int(kv[1].get("次数", 0)))
-            条目["词语"] = dict(保留[:_每域上限])
-        条目["更新"] = time.strftime('%Y-%m-%d %H:%M:%S')
-        data[域] = 条目
-    # 总域上限: 淘汰"更新"最旧的域
-    if len(data) > _总域上限:
-        有序 = sorted(data.items(), key=lambda kv: str(kv[1].get("更新", "")))
-        data = dict(有序[-_总域上限:])
-    tmp = p.with_name(p.name + f'.tmp.{os.getpid()}')
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
-    os.replace(tmp, p)
+        for 域, 词表 in 候选.items():
+            条目 = data.get(域)
+            if not isinstance(条目, dict):
+                条目 = {"词语": {}, "更新": ""}
+            词语 = 条目.setdefault("词语", {})
+            if not isinstance(词语, dict):
+                词语 = {}
+                条目["词语"] = 词语
+            for 文本, 次数, 类别, 末 in 词表:
+                旧 = 词语.get(文本)
+                if isinstance(旧, dict):
+                    旧["次数"] = int(旧.get("次数", 0)) + 次数
+                    旧["末见"] = 末
+                    旧["类别"] = 类别 or 旧.get("类别", "")
+                else:
+                    词语[文本] = {"次数": 次数, "类别": 类别,
+                                "首见": 末, "末见": 末}
+                变动 += 1
+            # 每域上限: 保留次数最多的 _每域上限 条
+            if len(词语) > _每域上限:
+                保留 = sorted(词语.items(), key=lambda kv: -int(kv[1].get("次数", 0)))
+                条目["词语"] = dict(保留[:_每域上限])
+            条目["更新"] = time.strftime('%Y-%m-%d %H:%M:%S')
+            data[域] = 条目
+        # 总域上限: 淘汰"更新"最旧的域
+        if len(data) > _总域上限:
+            有序 = sorted(data.items(), key=lambda kv: str(kv[1].get("更新", "")))
+            data = dict(有序[-_总域上限:])
+        tmp = p.with_name(f'{p.name}.tmp.{os.getpid()}.{threading.get_ident()}')
+        try:
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
+            os.replace(tmp, p)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass    # 刻意静默: 写盘失败后的临时文件清理异常不掩盖原始 OSError
+            raise
     if 变动:
         _log.info(f"[广告词学习] 待审清单更新 {变动} 条 (共 {len(data)} 域) —— "
                   f"见 数据/待审广告词.json, 人工审核后采纳")

@@ -46,17 +46,23 @@ def 保存(items) -> bool:
 
     M1 修复: 旧实现直接 write_text, 崩溃/断电可致 书架.json 损坏 →
     加载() 静默返回空列表, 全部书架记录无痕丢失。对齐 爬取历史/风控事件 模式。"""
+    tmp = None
     try:
         p = Path(书架路径()).resolve()
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_name(p.name + '.tmp')
-        tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2),
-                       encoding='utf-8')
+        tmp = p.with_name(f'{p.name}.tmp.{os.getpid()}.{threading.get_ident()}')
         from 文件锁 import 写锁
-        with 写锁(str(p)):      # R03: 跨进程串行写
+        with 写锁(str(p)):      # R03: 跨进程串行写 (tmp 写盘与替换同在锁内)
+            tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2),
+                           encoding='utf-8')
             os.replace(tmp, p)
         return True
     except Exception:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass    # 刻意静默: 临时书架文件清理失败不影响外层 False 返回
         return False
 
 

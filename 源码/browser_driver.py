@@ -224,11 +224,26 @@ class PlaywrightDriver:
         self._started = True
 
     def get(self, url):
-        """访问页面 (等待 DOMContentLoaded)"""
+        """访问页面 (等待 DOMContentLoaded; 导航前校验公网 URL 防 SSRF)"""
+        from sites_config import validate_public_url
+        validate_public_url(url)
         self._ensure_started()
         self.last_nav_error = ''
         try:
             self._page.goto(url, wait_until='domcontentloaded', timeout=self._timeout)
+            cur = self._page.url or ''
+            if cur and cur.startswith(('http://', 'https://')):
+                try:
+                    validate_public_url(cur)
+                except ValueError as _se:
+                    self.last_nav_error = str(_se)
+                    try:
+                        self._page.goto('about:blank', timeout=3000)
+                    except Exception:
+                        pass    # 刻意静默: SSRF 拦截后重置空白页失败不影响外层抛出安全异常
+                    raise
+        except ValueError:
+            raise
         except Exception as _e:
             self.last_nav_error = f'{type(_e).__name__}: {_e}'
             _dbg("浏览器驱动", f'页面加载异常 ({url}): {self.last_nav_error[:160]}')

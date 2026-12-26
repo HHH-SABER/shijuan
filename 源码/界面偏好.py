@@ -20,6 +20,7 @@ from pathlib import Path
 
 _锁 = threading.Lock()
 _缓存: dict | None = None
+_缓存元信息: tuple | None = None
 
 _默认 = {
     "提示音": True,      # 任务终态提示音 (关掉后只是不响, 通知仍弹)
@@ -35,19 +36,30 @@ def _路径() -> str:
     return os.path.join(get_state_root(), "数据", _文件名)
 
 
+def _文件指纹(path: str) -> tuple:
+    try:
+        st = os.stat(path)
+        return (os.path.abspath(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (os.path.abspath(path), 0, 0)
+
+
 def _载入() -> dict:
-    global _缓存
-    if _缓存 is not None:
+    global _缓存, _缓存元信息
+    path = _路径()
+    fp = _文件指纹(path)
+    if _缓存 is not None and _缓存元信息 == fp:
         return _缓存
     cfg = dict(_默认)
     try:
-        with open(_路径(), "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             disk = json.load(f)
         if isinstance(disk, dict):
             cfg.update(disk)
     except (OSError, ValueError):
         pass  # 缺失/损坏 → 用默认值 (启动路径不能因此崩)
     _缓存 = cfg
+    _缓存元信息 = fp
     return cfg
 
 
@@ -65,7 +77,7 @@ def 取(键: str, 默认=None):
 
 def 设置(键: str, 值) -> bool:
     """原子写回并同步缓存; 失败返回 False (调用方自行留痕)"""
-    global _缓存
+    global _缓存, _缓存元信息
     try:
         from 文件锁 import 写锁
         path = _路径()
@@ -79,6 +91,7 @@ def 设置(键: str, 值) -> bool:
                 json.dumps(cfg, ensure_ascii=False, indent=2), encoding='utf-8')
             os.replace(tmp, path)
             _缓存 = cfg
+            _缓存元信息 = _文件指纹(path)
         return True
     except OSError:
         return False

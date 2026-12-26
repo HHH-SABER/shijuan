@@ -263,6 +263,8 @@ class Test桌面壳逻辑(unittest.TestCase):
 
     def test_现代前端构建产物包含关闭隐藏托盘弹窗与设置文案(self):
         assets_dir = Path(__file__).resolve().parents[1] / "源码" / "远控" / "web_dist" / "assets"
+        if not assets_dir.is_dir():
+            self.skipTest("未构建现代前端产物 源码/远控/web_dist/assets")
         js_files = list(assets_dir.glob("*.js"))
         self.assertTrue(js_files)
         bundle = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in js_files)

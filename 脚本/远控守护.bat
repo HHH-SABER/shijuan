@@ -1,9 +1,18 @@
 @echo off
-rem 远控服务守护: 服务退出/崩溃后 5 秒自动拉起 (由 安装远控服务.bat 注册)
-cd /d "%~dp0.."
-set 远控_无暂停=1
+rem Remote control watchdog: auto-restart 5s after exit
+chcp 65001 >nul
+setlocal
+set "ROOT_DIR=%~dp0.."
+if not exist "%ROOT_DIR%\鍚姩杩滄帶.bat" if defined SHIJUAN_ROOT set "ROOT_DIR=%SHIJUAN_ROOT%"
+if not exist "%ROOT_DIR%\鍚姩杩滄帶.bat" (
+    echo [ERROR] Shijuan project root not found. Re-run 瀹夎杩滄帶鏈嶅姟.bat from project 鑴氭湰\ folder.
+    pause
+    exit /b 1
+)
+cd /d "%ROOT_DIR%"
+set SHIJUAN_NO_PAUSE=1
 :loop
-call "%~dp0启动远控.bat"
-echo [守护] 远控服务已退出, 5 秒后自动重启 (Ctrl+C 终止守护)...
+call "%ROOT_DIR%\鍚姩杩滄帶.bat"
+echo [WATCHDOG] Remote server exited, restarting in 5s (Ctrl+C to stop)...
 timeout /t 5 /nobreak >nul
 goto loop

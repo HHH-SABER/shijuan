@@ -1,18 +1,33 @@
 @echo off
-rem 注册/卸载 远控服务开机自启 - 免管理员: 放入用户启动文件夹
+rem Register / unregister Shijuan remote control auto-start in user Startup folder
+chcp 65001 >nul
 setlocal
-set "启动夹=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup"
-if /i "%~1"=="卸载" (
-    del "%启动夹%\远控服务.bat" 2>nul
-    echo 已卸载。
-    pause
-    exit /b 0
-)
-copy /y "%~dp0远控守护.bat" "%启动夹%\远控服务.bat" >nul
+set "STARTUP_DIR=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup"
+set "TARGET_BAT=%STARTUP_DIR%\shijuan-remote-watchdog.bat"
+set "LEGACY_BAT=%STARTUP_DIR%\杩滄帶鏈嶅姟.bat"
+if /i "%~1"=="uninstall" goto UNINSTALL
+if /i "%~1"=="鍗歌浇" goto UNINSTALL
+
+for %%I in ("%~dp0..") do set "PROJ_ROOT=%%~fI"
+(
+    echo @echo off
+    echo chcp 65001 ^>nul
+    echo set "SHIJUAN_ROOT=%PROJ_ROOT%"
+    echo call "%PROJ_ROOT%\鑴氭湰\杩滄帶瀹堟姢.bat"
+) > "%TARGET_BAT%"
 if errorlevel 1 (
-    echo [ERROR] 复制到启动文件夹失败
+    echo [ERROR] Failed to write startup launcher: %TARGET_BAT%
 ) else (
-    echo 已注册: 登录后自动启动远控服务 - 含崩溃自动拉起
-    echo 卸载请运行: %~nx0 卸载
+    echo [OK] Registered auto-start watchdog at: %TARGET_BAT%
+    echo      Project root: %PROJ_ROOT%
+    echo      To remove: %~nx0 uninstall
 )
 pause
+exit /b 0
+
+:UNINSTALL
+del /q "%TARGET_BAT%" 2>nul
+del /q "%LEGACY_BAT%" 2>nul
+echo [OK] Unregistered auto-start watchdog.
+pause
+exit /b 0

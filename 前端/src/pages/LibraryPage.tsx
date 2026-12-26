@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { motion } from 'framer-motion'
 import {
   ArrowUpDown,
@@ -70,6 +70,11 @@ function timeBucketKey(ts?: number): 'today' | 'week' | 'month' | 'earlier' {
   return 'earlier'
 }
 
+function safeHttpUrl(raw: any): string {
+  const s = String(raw || '').trim()
+  return /^https?:\/\//i.test(s) ? s : ''
+}
+
 export const LibraryPage: React.FC<LibraryPageProps> = ({ t, overview, notify }) => {
   const isLocal = overview?.本机 !== false
   const [books, setBooks] = useState<BookItem[]>([])
@@ -137,6 +142,9 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ t, overview, notify })
   const [chapIdx, setChapIdx] = useState(0)
   const [chapText, setChapText] = useState('')
   const [fontSize, setFontSize] = useState(16)
+  const readerArticleRef = useRef<HTMLElement | null>(null)
+  const readerReqSeqRef = useRef(0)
+  const [updatingMangaId, setUpdatingMangaId] = useState<string | null>(null)
 
   useEffect(() => {
     try {
@@ -385,6 +393,19 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ t, overview, notify })
     }
   }
 
+  async function handleUpdateManga(book: BookItem) {
+    if (updatingMangaId === book.id) return
+    setUpdatingMangaId(book.id)
+    try {
+      await apiFetch(`/api/v1/manga/${encodeURIComponent(book.id)}/update`, { method: 'POST' })
+      notify(t.library.mangaUpdateStarted, 'ok')
+    } catch (err: any) {
+      notify(err?.message || 'Update manga failed', 'err')
+    } finally {
+      setUpdatingMangaId(null)
+    }
+  }
+
   function buildBookMenuItems(book: BookItem): ActionMenuItem[] {
     const isManga = book.品类 === '漫画'
     const items: ActionMenuItem[] = []
@@ -405,7 +426,25 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ t, overview, notify })
         setQuickNewGroup('')
       },
     })
-    if (!isManga) {
+    if (isManga) {
+      items.push({
+        id: 'manga-read',
+        label: t.library.mangaRead,
+        icon: <BookOpen className="w-3.5 h-3.5" />,
+        dividerBefore: true,
+        onSelect: () => {
+          window.open(buildAuthedUrl(`/manga/${encodeURIComponent(book.id)}`), '_blank', 'noopener,noreferrer')
+        },
+      })
+      if (book.可追更) {
+        items.push({
+          id: 'manga-update',
+          label: t.library.mangaUpdate,
+          icon: <RefreshCw className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />,
+          onSelect: () => handleUpdateManga(book),
+        })
+      }
+    } else {
       items.push(
         {
           id: 'read',
@@ -458,7 +497,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ t, overview, notify })
         }),
       })
       const r = res.结果 || {}
-      notify(`${t.library.rewashDone}: ${r.章节数 || 0} ch.`, 'ok')
+      notify(`${t.library.rewashDone}: ${r.章节数 || 0} ${t.library.qcChapterUnit}`, 'ok')
       setRewashBook(null)
       loadBooks()
     } catch (err: any) {
@@ -469,32 +508,55 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ t, overview, notify })
   }
 
   async function openReader(book: BookItem) {
+    const seq = ++readerReqSeqRef.current
     setReadBook(book)
     setChapters([])
-    setChapText('')
+    setChapText(t.common.loading)
     try {
       const res = await apiFetch(`/api/v1/books/${encodeURIComponent(book.id)}/chapters`)
+      if (seq !== readerReqSeqRef.current) return
       const list = (res.章节 || []).map((c: any, idx: number) => ({
-        序号: typeof c === 'object' ? c.序号 ?? idx : idx,
+        序号: typeof c === 'object' ? (c.序 ?? c.序号 ?? idx) : idx,
         标题: typeof c === 'object' ? c.标题 : String(c),
       }))
       setChapters(list)
       if (list.length > 0) {
-        await loadChapter(book.id, 0)
+        const saved = typeof res.进度 === 'number' ? Math.max(0, Math.min(list.length - 1, res.进度)) : 0
+        await loadChapter(book.id, saved, false)
+      } else {
+        setChapText(t.common.empty)
       }
     } catch (err: any) {
-      notify(err?.message || 'Reader error', 'err')
+      if (seq === readerReqSeqRef.current) {
+        notify(err?.message || 'Reader error', 'err')
+      }
     }
   }
 
-  async function loadChapter(bookId: string, idx: number) {
+  async function loadChapter(bookId: string, idx: number, persistProgress = true) {
+    const seq = ++readerReqSeqRef.current
     setChapIdx(idx)
     setChapText(t.common.loading)
+    if (readerArticleRef.current) {
+      readerArticleRef.current.scrollTop = 0
+    }
     try {
       const res = await apiFetch(`/api/v1/books/${encodeURIComponent(bookId)}/content/${idx}`)
+      if (seq !== readerReqSeqRef.current) return
       setChapText(res.内容 || res.content || '')
+      if (readerArticleRef.current) {
+        readerArticleRef.current.scrollTop = 0
+      }
+      if (persistProgress) {
+        apiFetch(`/api/v1/books/${encodeURIComponent(bookId)}/progress`, {
+          method: 'POST',
+          body: JSON.stringify({ 章节: idx }),
+        }).catch(() => {})
+      }
     } catch (err: any) {
-      setChapText(err?.message || 'Load failed')
+      if (seq === readerReqSeqRef.current) {
+        setChapText(err?.message || 'Load failed')
+      }
     }
   }
 
@@ -549,7 +611,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ t, overview, notify })
               </button>
             </div>
             <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] font-mono" style={{ color: 'var(--muted)' }}>
-              <span>{kb || `${book.话数 || book.章节数 || 0} ch.`}</span>
+              <span>{kb || `${book.话数 || book.章节数 || 0} ${t.library.qcChapterUnit}`}</span>
               {mtimeText && (
                 <span className="inline-flex items-center gap-1">
                   <Clock className="w-3 h-3 opacity-70" />
@@ -592,7 +654,32 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ t, overview, notify })
           className="px-3 py-2.5 border-t flex flex-wrap items-center gap-1.5 text-xs"
           style={{ borderColor: 'var(--border)', background: 'var(--surface-2)' }}
         >
-          {!isManga && (
+          {isManga ? (
+            <>
+              <a
+                href={buildAuthedUrl(`/manga/${encodeURIComponent(book.id)}`)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-2.5 py-1 rounded-lg inline-flex items-center gap-1 font-medium"
+                style={{ background: 'var(--surface)', color: 'var(--fg)' }}
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                {t.library.mangaRead}
+              </a>
+              {book.可追更 && (
+                <button
+                  type="button"
+                  disabled={updatingMangaId === book.id}
+                  onClick={() => handleUpdateManga(book)}
+                  className="px-2.5 py-1 rounded-lg inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                  style={{ background: 'var(--surface)', color: 'var(--accent)' }}
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${updatingMangaId === book.id ? 'animate-spin' : ''}`} />
+                  {t.library.mangaUpdate}
+                </button>
+              )}
+            </>
+          ) : (
             <>
               <button
                 type="button"
@@ -631,6 +718,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ t, overview, notify })
                 className="p-1.5 rounded-lg inline-flex items-center cursor-pointer"
                 style={{ background: 'var(--surface)', color: 'var(--muted)' }}
                 title={t.library.openFolder}
+                aria-label={t.library.openFolder}
               >
                 <FolderOpen className="w-3.5 h-3.5" />
               </button>
@@ -1060,14 +1148,16 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ t, overview, notify })
             const grade = ov.综合评级 || 'C'
             const hard = rep.硬失败章节 || []
             const soft = rep.软性警告章节 || []
+            const dups = rep.重复章 || rep.重复章节 || []
+            const truncs = rep.截断行 || rep.截断章节 || []
             const denoise = rep.清洗账单?.跨章去噪 || {}
             const recs = rep.修复建议 || []
             return (
               <div className="space-y-5">
                 <div className="flex flex-wrap items-center gap-4 p-4 rounded-2xl" style={{ background: 'var(--surface-2)' }}>
                   <div
-                    className="w-16 h-16 rounded-2xl flex items-center justify-center text-3xl font-black text-white shrink-0"
-                    style={{ background: gradeColor(grade) }}
+                    className="w-16 h-16 rounded-2xl flex items-center justify-center text-3xl font-black shrink-0"
+                    style={{ background: gradeColor(grade), color: 'var(--badge-fg)' }}
                   >
                     {grade}
                   </div>
@@ -1107,41 +1197,49 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ t, overview, notify })
                         <thead style={{ background: 'var(--surface-2)' }}>
                           <tr>
                             <th className="p-2">#</th>
-                            <th className="p-2">Title</th>
-                            <th className="p-2">Reasons</th>
-                            <th className="p-2">Link</th>
+                            <th className="p-2">{t.library.qcColTitle}</th>
+                            <th className="p-2">{t.library.qcColReasons}</th>
+                            <th className="p-2">{t.library.qcColLink}</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {hard.slice(0, 50).map((item: any, idx: number) => (
-                            <tr key={idx} className="border-t" style={{ borderColor: 'var(--border)' }}>
-                              <td className="p-2 font-mono">#{item.序号}</td>
-                              <td className="p-2">{item.标题}</td>
-                              <td className="p-2" style={{ color: 'var(--muted)' }}>
-                                {(item.原因 || []).join('; ')}
-                                {item.LLM建议 ? ` · ${item.LLM建议}` : ''}
-                              </td>
-                              <td className="p-2">
-                                {item.URL ? (
-                                  <a
-                                    href={item.URL}
-                                    target="_blank"
-                                    rel="noreferrer"
-                                    className="inline-flex items-center gap-1"
-                                    style={{ color: 'var(--info)' }}
-                                  >
-                                    {t.library.qcOpenLink}
-                                    <ExternalLink className="w-3 h-3" />
-                                  </a>
-                                ) : (
-                                  '—'
-                                )}
-                              </td>
-                            </tr>
-                          ))}
+                          {hard.slice(0, 50).map((item: any, idx: number) => {
+                            const href = safeHttpUrl(item.URL)
+                            return (
+                              <tr key={idx} className="border-t" style={{ borderColor: 'var(--border)' }}>
+                                <td className="p-2 font-mono">#{item.序号}</td>
+                                <td className="p-2">{item.标题}</td>
+                                <td className="p-2" style={{ color: 'var(--muted)' }}>
+                                  {(item.原因 || []).join('; ')}
+                                  {item.LLM建议 ? ` · ${item.LLM建议}` : ''}
+                                </td>
+                                <td className="p-2">
+                                  {href ? (
+                                    <a
+                                      href={href}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1"
+                                      style={{ color: 'var(--info)' }}
+                                    >
+                                      {t.library.qcOpenLink}
+                                      <ExternalLink className="w-3 h-3" />
+                                    </a>
+                                  ) : (
+                                    '—'
+                                  )}
+                                </td>
+                              </tr>
+                            )
+                          })}
                         </tbody>
                       </table>
                     </div>
+                    {hard.length > 50 && (
+                      <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                        {t.library.qcMoreItems.replace('{shown}', '50').replace('{total}', String(hard.length))}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -1160,6 +1258,41 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ t, overview, notify })
                         </div>
                       ))}
                     </div>
+                    {soft.length > 30 && (
+                      <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                        {t.library.qcMoreItems.replace('{shown}', '30').replace('{total}', String(soft.length))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {dups.length > 0 && (
+                  <div className="space-y-2">
+                    <h3 className="text-xs font-semibold" style={{ color: 'var(--warning)' }}>
+                      {t.library.qcDup} ({dups.length})
+                    </h3>
+                    <div className="space-y-1">
+                      {dups.slice(0, 20).map((d: any, idx: number) => (
+                        <div key={idx} className="text-xs p-2 rounded-xl font-mono" style={{ background: 'var(--surface-2)' }}>
+                          {Array.isArray(d) ? `#${d[0]} ${d[1]} = #${d[2]} ${d[3]}` : JSON.stringify(d)}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {truncs.length > 0 && (
+                  <div className="space-y-2">
+                    <h3 className="text-xs font-semibold" style={{ color: 'var(--warning)' }}>
+                      {t.library.qcTrunc} ({truncs.length})
+                    </h3>
+                    <div className="space-y-1">
+                      {truncs.slice(0, 20).map((tr: any, idx: number) => (
+                        <div key={idx} className="text-xs p-2 rounded-xl font-mono" style={{ background: 'var(--surface-2)' }}>
+                          {typeof tr === 'string' ? tr : `${tr.章 || tr.章节 || ''} · ${tr.文 || tr.行 || JSON.stringify(tr)}`}
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
 
@@ -1169,7 +1302,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ t, overview, notify })
                     <div className="space-y-1.5">
                       {denoise.模板明细.map((m: any, idx: number) => (
                         <div key={idx} className="text-xs p-2.5 rounded-xl font-mono" style={{ background: 'var(--surface-2)' }}>
-                          [{m.位置} · {m.命中章数} ch.] {m.样例}
+                          [{m.位置} · {m.命中章数} {t.library.qcChapterUnit}] {m.样例}
                         </div>
                       ))}
                     </div>
@@ -1287,6 +1420,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ t, overview, notify })
           </div>
         </div>
         <article
+          ref={readerArticleRef}
           className="h-[52vh] overflow-y-auto px-2 leading-loose whitespace-pre-wrap"
           style={{ fontSize: `${fontSize}px` }}
         >

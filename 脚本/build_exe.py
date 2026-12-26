@@ -490,18 +490,21 @@ def main():
             log("[ERROR] _flet_client/ not found! Run ensure_flet_cache.py first.")
             sys.exit(3)
     # 站点配置默认模板 (可选; 本地形态=完整内置站点, 公开形态=空模板)
-    if os.path.isfile(sites_config_src):
-        add_data_list.append(f"{sites_config_src}:.")
-        log("[OK] Bundling 站点配置.json (本地模板: 站点适配_本地/站点配置模板.json)")
-    else:
-        try:
-            _empty_cfg = os.path.join(tempfile.gettempdir(), "站点配置_空模板.json")
-            # 链式 resolve().write_text(): 动态路径写入前规范化 (静态扫描要求)
-            Path(_empty_cfg).resolve().write_text("[]", encoding="utf-8")
-            add_data_list.append(f"{_empty_cfg}:.")
-            log("[INFO] 站点适配_本地/站点配置模板.json 不存在 (公开形态), 打包空站点配置模板")
-        except OSError as e:
-            log(f"[WARN] 空站点配置模板生成失败, EXE 首启将自动生成: {e}")
+    # 必须按标准文件名 站点配置.json 落入包根 (.), 否则 _path_utils.resolve_data_file("站点配置.json") 找不到
+    _tmp_sites_dir = None
+    try:
+        _tmp_sites_dir = tempfile.mkdtemp(prefix="shijuan_sites_")
+        _staged_sites_cfg = os.path.join(_tmp_sites_dir, "站点配置.json")
+        if os.path.isfile(sites_config_src):
+            shutil.copy2(sites_config_src, _staged_sites_cfg)
+            add_data_list.append(f"{_staged_sites_cfg}:.")
+            log("[OK] Bundling 站点配置.json (本地模板: 站点适配_本地/站点配置模板.json)")
+        else:
+            Path(_staged_sites_cfg).resolve().write_text("[]", encoding="utf-8")
+            add_data_list.append(f"{_staged_sites_cfg}:.")
+            log("[INFO] 站点适配_本地/站点配置模板.json 不存在 (公开形态), 打包空站点配置模板 (站点配置.json)")
+    except OSError as e:
+        log(f"[WARN] 站点配置.json 模板暂存失败, EXE 首启将自动生成: {e}")
     # 浏览器插件 (Chrome/Edge 双版本, 2026-10-20): 软件内安装的数据源。
     # 插件/构建两版.py 的产物 → 打包为 插件/dist/<浏览器>; EXE 里
     # 插件安装.安装源() 的第一候选即 BASE_DIR/插件/dist/<浏览器>。
@@ -556,12 +559,17 @@ def main():
         log("[INFO] 源码/远控/web_dist 未构建, 跳过现代前端打包 (经典面板 / 仍可用)")
     # ddddocr 模型（WAF 图片验证码识别必需；onnx 模型不会被 PyInstaller 自动收集，
     # 缺包时 EXE 内报 模型文件不存在: common_old.onnx，识别失败导致 401 0章）
-    ddddocr_dir = os.path.join(ROOT, ".venv", "Lib", "site-packages", "ddddocr")
-    if os.path.isdir(ddddocr_dir):
+    ddddocr_dir = ""
+    try:
+        import ddddocr as _ddddocr
+        ddddocr_dir = os.path.dirname(_ddddocr.__file__)
+    except ImportError:
+        ddddocr_dir = os.path.join(ROOT, ".venv", "Lib", "site-packages", "ddddocr")
+    if ddddocr_dir and os.path.isdir(ddddocr_dir):
         add_data_list.append(f"{ddddocr_dir}:ddddocr")
         log(f"[OK] Bundling ddddocr models from {ddddocr_dir}")
     else:
-        log("[ERROR] ddddocr not installed! Run .venv\\Scripts\\pip.exe install -r requirements.txt")
+        log("[ERROR] ddddocr not installed! Run pip install -r requirements.txt")
         sys.exit(4)
     # Rust 加速扩展 rust_core.pyd（内容质检/码点流解码的 PyO3 abi3 扩展）。
     # 放到 bundle 根 (.): onefile 解压后 _MEIPASS 在 sys.path 上, `import rust_core`
@@ -663,6 +671,7 @@ def main():
             "风控事件", "站点漂移检测", "dns_doh", "content_decoder",
             "decrypt_utils", "captcha_module", "waf_captcha", "browser_driver",
             "site_probe", "epub_exporter", "任务事件", "日志",
+            "备用源", "协议唤起", "广告词自学习", "文件锁", "目录链接工具",
             "gui_components.task_manager", "gui_components.tray",
             "pystray", "PIL.Image", "PIL.ImageDraw",
         ])
@@ -713,9 +722,11 @@ def main():
     log("")
     log(f"==== BUILD FINISHED exit={code} {time.strftime('%Y-%m-%d %H:%M:%S')} ====")
 
+    if _tmp_sites_dir:
+        shutil.rmtree(_tmp_sites_dir, ignore_errors=True)
     if code != 0:
         恢复dist用户数据(dist, _dist_stash)   # 失败也把用户数据放回 dist
-        log(f"[ERROR] Build FAILED (exit={code}). Full output saved to build_log.txt.")
+        log(f"[ERROR] Build FAILED (exit={code}). Full output saved to _agent/build_log.txt.")
         log("  Common fixes:")
         log("    - Missing deps   : .venv\\Scripts\\pip.exe install -r requirements.txt")
         log("    - Flet client download stuck  : reconnect network or set HTTP_PROXY env var")
@@ -735,13 +746,20 @@ def main():
         log("[CLEAN] Removed temp version file")
     except OSError:
         pass  # 刻意静默: 临时版本文件删除失败无功能影响 (构建已结束, 残留由下次清理)
-    # 自动清理 PyInstaller 编译中间产物 build/ (打包过程中重新生成, 无保留价值)
+    # 自动清理 PyInstaller 编译中间产物 build/ 与临时 .spec (每次构建按 CLI 参数重新生成)
     if os.path.isdir(build_dir) and not os.environ.get("WBC_SKIP_CLEAN"):
         try:
             shutil.rmtree(build_dir, ignore_errors=True)
             log("[CLEAN] Removed build/ (PyInstaller temp artifacts)")
         except OSError as e:
             log(f"[WARN] 清理 build/ 失败: {e}")
+    spec_file = os.path.join(ROOT, f"{exe_name}.spec")
+    if os.path.isfile(spec_file) and not os.environ.get("WBC_SKIP_CLEAN"):
+        try:
+            os.remove(spec_file)
+            log(f"[CLEAN] Removed temp spec file: {exe_name}.spec")
+        except OSError as e:
+            log(f"[WARN] 清理 {exe_name}.spec 失败: {e}")
     # 目标运行根目录: onefile 放 dist/; onedir 放 dist/拾卷/ (与 拾卷.exe 同级)
     _runtime_dir = os.path.join(dist, exe_name) if _args.mode == "onedir" else dist
     os.makedirs(_runtime_dir, exist_ok=True)
@@ -888,8 +906,48 @@ def main():
         _基础flet = _flet_pids(_base_tl)
         if "拾卷.exe" in _base_tl:
             log("[WARN] 检测到 拾卷.exe 已在运行, 冒烟测试跳过 (避免干扰现有会话)")
-        elif mode != "ONEFILE" or not os.path.isfile(final_exe):
-            log(f"[WARN] 产物为 {mode}, 冒烟测试仅支持 ONEFILE, 跳过")
+        elif not os.path.isfile(final_exe):
+            log(f"[WARN] 未找到产物 {final_exe}, 冒烟测试跳过")
+        elif _args.ui == "modern":
+            # 现代 Web 桌面壳不拉起 flet.exe: 启动 --no-open 在临时端口轮询 /api/v1/healthz 验证
+            import socket as _sock
+            import urllib.request as _ureq
+            with _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM) as _s:
+                _s.bind(("127.0.0.1", 0))
+                _smoke_port = _s.getsockname()[1]
+            log(f"[SMOKE] 启动现代桌面 EXE 验活 (mode={mode}, port={_smoke_port}, 最长 60s)...")
+            _smoke_ok = False
+            _diag = ""
+            _proc = subprocess.Popen(
+                [final_exe, "--no-open", "--port", str(_smoke_port)],
+                cwd=final_exe_dir,
+            )
+            try:
+                _url = f"http://127.0.0.1:{_smoke_port}/api/v1/healthz"
+                _opener = _ureq.build_opener(_ureq.ProxyHandler({}))
+                for _ in range(40):
+                    time.sleep(1.5)
+                    if _proc.poll() is not None:
+                        _diag = f"现代桌面 EXE 提前退出 (exit={_proc.returncode})"
+                        break
+                    try:
+                        with _opener.open(_url, timeout=2) as _resp:
+                            if _resp.status == 200:
+                                _smoke_ok = True
+                                break
+                    except Exception:
+                        continue
+            finally:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(_proc.pid)],
+                               capture_output=True)
+            if _smoke_ok:
+                log("[OK] 冒烟通过 (强验证): 现代桌面 EXE /api/v1/healthz 200 OK")
+            else:
+                log(f"[ERROR] 现代桌面冒烟失败: {_diag or '60s 内 /api/v1/healthz 未就绪'}")
+                _dump_crash_log(final_exe_dir)
+                sys.exit(5)
+        elif mode != "ONEFILE":
+            log(f"[WARN] 产物为 {mode}, Flet 冒烟测试仅支持 ONEFILE, 跳过")
         else:
             log("[SMOKE] 启动 EXE 验证 (最长 90s; 新出现 flet 客户端=强通过; "
                 "CI 无 GPU/桌面环境降级为'无报错对话框+进程存活'弱验证)")
@@ -946,4 +1004,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main() or 0)

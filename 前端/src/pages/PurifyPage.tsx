@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { Download, Plus, Save, Sparkles, Trash2 } from 'lucide-react'
 import { apiFetch, PurifyRule } from '../api'
 import { Modal } from '../components/Modal'
@@ -12,20 +12,36 @@ const DEFAULT_SAMPLE = `夜色微凉，他提着风灯走过青石长街。【�
 
 "Did you hear that bell?" Mara whispered softly. [Promo Watermark 123]`
 
+function newRuleId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `rule_${crypto.randomUUID().slice(0, 8)}`
+  }
+  return `rule_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+}
+
 export const PurifyPage: React.FC<PurifyPageProps> = ({ t, notify }) => {
   const [rules, setRules] = useState<PurifyRule[]>([])
+  const [loading, setLoading] = useState(true)
+  const [dirty, setDirty] = useState(false)
   const [sample, setSample] = useState(DEFAULT_SAMPLE)
+  const [scopeDomain, setScopeDomain] = useState('')
+  const [scopeTitle, setScopeTitle] = useState('')
   const [preview, setPreview] = useState<any>(null)
   const [saving, setSaving] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
   const [importText, setImportText] = useState('')
+  const previewSeqRef = useRef(0)
 
   async function loadRules() {
+    setLoading(true)
     try {
       const res = await apiFetch('/api/v1/admin/rules')
       setRules(res.规则 || [])
+      setDirty(false)
     } catch (err: any) {
       notify(err?.message || 'Load failed', 'err')
+    } finally {
+      setLoading(false)
     }
   }
 
@@ -33,13 +49,21 @@ export const PurifyPage: React.FC<PurifyPageProps> = ({ t, notify }) => {
     loadRules()
   }, [])
 
-  async function runPreview(curRules = rules, curSample = sample) {
+  async function runPreview(curRules = rules, curSample = sample, dom = scopeDomain, bookTitle = scopeTitle) {
+    const seq = ++previewSeqRef.current
     try {
       const res = await apiFetch('/api/v1/admin/rules/preview', {
         method: 'POST',
-        body: JSON.stringify({ text: curSample, rules: curRules }),
+        body: JSON.stringify({
+          text: curSample,
+          rules: curRules,
+          domain: dom.trim(),
+          book_title: bookTitle.trim(),
+        }),
       })
-      setPreview(res)
+      if (seq === previewSeqRef.current) {
+        setPreview(res)
+      }
     } catch {
       // ignore transient preview error
     }
@@ -47,16 +71,17 @@ export const PurifyPage: React.FC<PurifyPageProps> = ({ t, notify }) => {
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      runPreview(rules, sample)
+      runPreview(rules, sample, scopeDomain, scopeTitle)
     }, 220)
     return () => clearTimeout(timer)
-  }, [rules, sample])
+  }, [rules, sample, scopeDomain, scopeTitle])
 
   function addRule() {
+    setDirty(true)
     setRules((prev) => [
       ...prev,
       {
-        id: `rule_${Date.now().toString(36)}`,
+        id: newRuleId(),
         名称: `Rule ${prev.length + 1}`,
         分组: '通用',
         模式: '',
@@ -71,10 +96,12 @@ export const PurifyPage: React.FC<PurifyPageProps> = ({ t, notify }) => {
   }
 
   function updateRule(idx: number, patch: Partial<PurifyRule>) {
+    setDirty(true)
     setRules((prev) => prev.map((r, i) => (i === idx ? { ...r, ...patch } : r)))
   }
 
   function removeRule(idx: number) {
+    setDirty(true)
     setRules((prev) => prev.filter((_, i) => i !== idx))
   }
 
@@ -86,6 +113,7 @@ export const PurifyPage: React.FC<PurifyPageProps> = ({ t, notify }) => {
         body: JSON.stringify({ 规则: rules }),
       })
       setRules(res.规则 || rules)
+      setDirty(false)
       notify(t.common.saved, 'ok')
     } catch (err: any) {
       notify(err?.message || 'Save failed', 'err')
@@ -97,11 +125,19 @@ export const PurifyPage: React.FC<PurifyPageProps> = ({ t, notify }) => {
   async function handleImport() {
     try {
       const parsed = JSON.parse(importText)
+      // 若有未保存的本地编辑，先自动保存再合并导入，避免丢弃本地改动
+      if (dirty) {
+        await apiFetch('/api/v1/admin/rules', {
+          method: 'PUT',
+          body: JSON.stringify({ 规则: rules }),
+        })
+      }
       const res = await apiFetch('/api/v1/admin/rules/import-legado', {
         method: 'POST',
         body: JSON.stringify({ data: parsed, merge: true }),
       })
       setRules(res.规则 || [])
+      setDirty(false)
       setImportOpen(false)
       setImportText('')
       notify(`+${res.导入数 || 0}`, 'ok')
@@ -147,6 +183,7 @@ export const PurifyPage: React.FC<PurifyPageProps> = ({ t, notify }) => {
           >
             <Save className="w-3.5 h-3.5" />
             {t.purify.saveRules}
+            {dirty && <span className="w-1.5 h-1.5 rounded-full bg-current" title={t.purify.unsavedWarn} />}
           </button>
         </div>
       </div>
@@ -154,7 +191,11 @@ export const PurifyPage: React.FC<PurifyPageProps> = ({ t, notify }) => {
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {/* Rule List */}
         <div className="space-y-3">
-          {rules.length === 0 ? (
+          {loading ? (
+            <div className="card-surface rounded-2xl p-8 text-center text-xs" style={{ color: 'var(--muted)' }}>
+              {t.common.loading}
+            </div>
+          ) : rules.length === 0 ? (
             <div className="card-surface rounded-2xl p-8 text-center text-xs" style={{ color: 'var(--muted)' }}>
               {t.common.empty}
             </div>
@@ -243,6 +284,23 @@ export const PurifyPage: React.FC<PurifyPageProps> = ({ t, notify }) => {
                 {t.purify.changedLines}: {preview.变更行数 || 0}
               </span>
             )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+            <input
+              value={scopeDomain}
+              onChange={(e) => setScopeDomain(e.target.value)}
+              placeholder={t.purify.scopeTestDomain}
+              className="px-2.5 py-1.5 rounded-lg border font-mono"
+              style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+            />
+            <input
+              value={scopeTitle}
+              onChange={(e) => setScopeTitle(e.target.value)}
+              placeholder={t.purify.scopeTestTitle}
+              className="px-2.5 py-1.5 rounded-lg border"
+              style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+            />
           </div>
 
           <textarea

@@ -1,27 +1,25 @@
 @echo off
-rem ---------- Ô¶¿Ø·şÎñÆô¶¯ (³£×¤»úÓÃ; ÊÖ»ú/Íâ²¿Éè±¸¾­ä¯ÀÀÆ÷·ÃÎÊ) ----------
+rem Shijuan Remote Control Server Launcher (ASCII-only + UTF-8 safe)
+chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
-set "PYTHON_EXE=%~dp0.venv\Scripts\python.exe"
-if exist "%~dp0.runtime\python314\python.exe" set "PYTHON_EXE=%~dp0.runtime\python314\python.exe"
+set "PYTHON_EXE=%~dp0.runtime\python314\python.exe"
+if not exist "%PYTHON_EXE%" set "PYTHON_EXE=%~dp0.venv\Scripts\python.exe"
 if not exist "%PYTHON_EXE%" (
-    echo [ERROR] .venv not found. Run: python -m venv .venv ^&^& .venv\Scripts\pip.exe install -r requirements.txt
+    echo [ERROR] Python runtime not found. Set up .runtime or .venv first.
     pause
     exit /b 1
 )
 
-rem ---------- deps ----------
 "%PYTHON_EXE%" -c "import fastapi, uvicorn" >nul 2>&1
 if errorlevel 1 (
     echo [WARN] fastapi/uvicorn missing. Installing from requirements.txt...
     "%PYTHON_EXE%" -m pip install -r requirements.txt
 )
 
-rem ---------- env ----------
 set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8
-set "PYTHONPATH=%~dp0Ô´Âë"
+set "PYTHONPATH=%~dp0æºç "
 
-"%PYTHON_EXE%" -m Ô¶¿Ø
-rem ÊØ»¤Ä£Ê½ (½Å±¾/Ô¶¿ØÊØ»¤.bat) ÏÂÃâÔİÍ£, ±ãÓÚ×Ô¶¯ÖØÆôÑ­»·
-if not "%Ô¶¿Ø_ÎŞÔİÍ£%"=="1" pause
+"%PYTHON_EXE%" -m è¿œæ§
+if not "%SHIJUAN_NO_PAUSE%"=="1" if not "%è¿œæ§_æ— æš‚åœ%"=="1" pause

@@ -64,6 +64,11 @@ def 规范化规则(原始: dict, 默认序号: int = 0) -> dict:
     """将单条规则规整为标准结构, 自动补全缺省字段并校验类型。"""
     d = dict(原始) if isinstance(原始, dict) else {}
     模式 = str(d.get('模式', d.get('pattern', '')) or '')
+    原始优先级 = d.get('优先级', d.get('order', None))
+    try:
+        优先级 = 100 if 原始优先级 is None or 原始优先级 == '' else int(原始优先级)
+    except (TypeError, ValueError):
+        优先级 = 100
     return {
         'id': str(d.get('id') or f'rule_{默认序号 or uuid.uuid4().hex[:8]}'),
         '名称': str(d.get('名称', d.get('name', '')) or f'规则 {默认序号 or ""}').strip(),
@@ -74,7 +79,7 @@ def 规范化规则(原始: dict, 默认序号: int = 0) -> dict:
         '启用': bool(d.get('启用', d.get('isEnabled', True))),
         '作用域': str(d.get('作用域', d.get('scope', '')) or '').strip(),
         '应用到标题': bool(d.get('应用到标题', d.get('scopeTitle', False))),
-        '优先级': int(d.get('优先级', d.get('order', 100)) or 100),
+        '优先级': 优先级,
     }
 
 

@@ -89,7 +89,7 @@ def main() -> int:
         pass  # 刻意静默: reconfigure 不可用时沿用默认编码, 提交功能不受影响
     ap = argparse.ArgumentParser(
         description='Mimosa 门禁期间的正式管道提交通道 (普通前进提交)')
-    ap.add_argument('-m', dest='标题', required=True, help='提交标题')
+    ap.add_argument('-m', dest='标题', default='', help='提交标题 (未使用 -F 时必填)')
     ap.add_argument('-b', dest='正文', default='',
                     help='提交正文 (可多行; 与 -m 之间空一行)')
     ap.add_argument('-F', dest='消息文件',
@@ -101,8 +101,10 @@ def main() -> int:
 
     if a.消息文件:
         msg = Path(a.消息文件).read_text(encoding='utf-8')
-    else:
+    elif a.标题:
         msg = a.标题 + (f'\n\n{a.正文}' if a.正文 else '')
+    else:
+        ap.error('必须提供 -m <提交标题> 或 -F <消息文件>')
 
     for f in a.文件:
         git('add', f)
@@ -116,10 +118,14 @@ def main() -> int:
         if 内联检查(已暂存) != 0:
             return 1
 
+    head_ref = git('symbolic-ref', 'HEAD')
+    if not head_ref.startswith('refs/heads/'):
+        print(f'✗ 当前 HEAD 非普通分支 ({head_ref}), 拒绝执行管道提交', file=sys.stderr)
+        return 1
     tree = git('write-tree')
     commit = git('commit-tree', tree, '-p', 'HEAD', '-m', msg)
-    git('update-ref', 'refs/heads/main', commit)
-    print(f'✓ 提交 {commit[:9]} 已落地 (HEAD 前移)')
+    git('update-ref', head_ref, commit)
+    print(f'✓ 提交 {commit[:9]} 已落地 ({head_ref} 前移)')
     print(git('log', '--oneline', '-2'))
     状态 = git('status', '-s')
     if 状态:

@@ -38,6 +38,7 @@ _polluted_hosts = set()  # 已确认污染的域名 (避免重复打印)
 # 会重复发起 DoH 查询 (惊群), "_polluted_hosts 判断-添加-打印"也会重复刷屏。
 # 锁的获取开销 (~百纳秒) 相对一次 DoH 查询 (毫秒级) 可忽略。
 _缓存锁 = threading.Lock()
+_doh_tls = threading.local()
 _orig_getaddrinfo = None
 # 模块导入时的真·原函数备份 (打补丁前的快照)。
 # 修复: install() 原实现备份"调用那一刻的 socket.getaddrinfo", 若此前已有代码
@@ -61,7 +62,11 @@ def _doh_query(host: str):
                 url,
                 headers={'accept': 'application/dns-json',
                          'User-Agent': 'Mozilla/5.0'})
-            with urllib.request.urlopen(req, timeout=8, context=_CTX) as r:
+            _opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                urllib.request.HTTPSHandler(context=_CTX),
+            )
+            with _opener.open(req, timeout=8) as r:
                 data = json.loads(r.read().decode('utf-8'))
             for ans in data.get('Answer', []):
                 if ans.get('type') == 1 and ans.get('data'):
@@ -101,8 +106,11 @@ def _patched_getaddrinfo(host, port, *args, **kwargs):
     # urlopen→getaddrinfo(已 patch)→再次 DoH 查询同一域名, 无限递归空转。
     if not isinstance(host, str):
         return _orig_getaddrinfo(host, port, *args, **kwargs)
-    if _is_ip_literal(host) or host in _DOH_ALLOWED_HOSTS \
-            or host == 'localhost' or host.endswith('.localhost'):
+    host_l = host.lower().rstrip('.')
+    if getattr(_doh_tls, 'in_doh', False):
+        return _orig_getaddrinfo(host, port, *args, **kwargs)
+    if _is_ip_literal(host_l) or host_l in _DOH_ALLOWED_HOSTS \
+            or host_l == 'localhost' or host_l.endswith('.localhost'):
         return _orig_getaddrinfo(host, port, *args, **kwargs)
     results = None
     try:
@@ -121,7 +129,11 @@ def _patched_getaddrinfo(host, port, *args, **kwargs):
         if cached and now - cached[1] < _CACHE_TTL:
             ip = cached[0]
         else:
-            ip = _doh_query(host)          # 网络调用, 不持锁 (勿把 ms 级 IO 放进临界区)
+            _doh_tls.in_doh = True
+            try:
+                ip = _doh_query(host)          # 网络调用, 不持锁 (勿把 ms 级 IO 放进临界区)
+            finally:
+                _doh_tls.in_doh = False
             with _缓存锁:
                 _doh_cache[host] = (ip, now) if ip else (None, now - _CACHE_TTL + 30)
         if ip:

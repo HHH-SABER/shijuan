@@ -92,9 +92,15 @@ def 提取候选书号(catalog_url: str) -> str:
     if not raw_segs:
         return ''
     # 情况 A: 末段是带扩展名的数字章节文件且倒数第二段是数字书号 (如 /files/72439/17666003.html)
+    # 注意: 若倒数第二段只是 1~2 位分桶目录而末段本身是 ≥3 位数字书号 (如 /index/73/73830.html),
+    # 应取末段书号而非桶目录!
     last_is_file = bool(re.search(r'\.(?:html?|php|aspx?)$', raw_segs[-1], re.I))
+    last_stem = re.sub(r'\.(?:html?|php|aspx?)$', '', raw_segs[-1], flags=re.I)
     if last_is_file and len(raw_segs) >= 2 and re.fullmatch(r'\d{2,}', raw_segs[-2]):
-        return raw_segs[-2]
+        prev_seg = raw_segs[-2]
+        if len(prev_seg) <= 2 and re.fullmatch(r'\d{3,}', last_stem):
+            return last_stem
+        return prev_seg
     # 情况 B: 清洗扩展名后取最右侧 ≥3 位纯数字段 (优先书号而非 1~2 位分类/页码桶)
     cleaned = [re.sub(r'\.(?:html?|php|aspx?)$', '', s, flags=re.I) for s in raw_segs]
     for seg in reversed(cleaned):

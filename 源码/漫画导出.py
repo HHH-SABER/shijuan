@@ -139,25 +139,38 @@ def 导出册(册名: str, 话目录s: Sequence[Path], 输出目录: Path, 格�
     # 一册只有一话（话级导出）→ 内部扁平, 不套同名目录; 多话（卷级）→ 分层
     分层 = len(话目录s) > 1
 
-    if 格式 == 'cbz':
-        # ZIP_STORED: webp/jpg 本身已压缩, DEFLATE 只多耗 CPU
-        with zipfile.ZipFile(临时, 'w', zipfile.ZIP_STORED) as z:
-            for 话名, p in 页s:
-                z.write(p, f'{册名}/{话名}/{p.name}' if 分层 else p.name)
-    else:
-        from PIL import Image
-        首 = Image.open(页s[0][1]).convert('RGB')
-        其余 = [Image.open(p).convert('RGB') for _, p in 页s[1:]]
-        try:
-            首.save(临时, 'PDF', save_all=True, append_images=其余,
-                    quality=_PDF_质量, resolution=_PDF_分辨率)
-        finally:
-            for im in 其余:
-                im.close()
-            首.close()
+    try:
+        if 格式 == 'cbz':
+            # ZIP_STORED: webp/jpg 本身已压缩, DEFLATE 只多耗 CPU
+            with zipfile.ZipFile(临时, 'w', zipfile.ZIP_STORED) as z:
+                for 话名, p in 页s:
+                    z.write(p, f'{册名}/{话名}/{p.name}' if 分层 else p.name)
+        else:
+            from PIL import Image
+            打开列表 = []
+            try:
+                for _, p in 页s:
+                    with Image.open(p) as raw_im:
+                        打开列表.append(raw_im.convert('RGB'))
+                首 = 打开列表[0]
+                其余 = 打开列表[1:]
+                首.save(临时, 'PDF', save_all=True, append_images=其余,
+                        quality=_PDF_质量, resolution=_PDF_分辨率)
+            finally:
+                for im in 打开列表:
+                    try:
+                        im.close()
+                    except Exception:
+                        pass    # 刻意静默: PDF 图片句柄收尾关闭失败不影响导出结果
 
-    临时.replace(目标)
-    return 目标
+        临时.replace(目标)
+        return 目标
+    except Exception:
+        try:
+            临时.unlink(missing_ok=True)
+        except OSError:
+            pass    # 刻意静默: 导出失败后的临时文件清理异常不掩盖原始错误
+        raise
 
 
 def 导出(源目录, 输出目录=None, 格式: str = 'cbz', 单位: str = '卷',

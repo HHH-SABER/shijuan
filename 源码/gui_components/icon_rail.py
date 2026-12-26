@@ -235,7 +235,7 @@ def build_top_bar(page, title_text: str, theme_toggle_btn, extra_controls=None) 
 
 
 # 项目仓库 (设计稿侧栏"访问 GitHub"卡片; 本项目自己的开源地址, 非站点信息)
-_仓库地址 = "https://github.com/HHH-SABER/book-crawler"
+_仓库地址 = "https://github.com/HHH-SABER/shijuan"
 
 # ====================================================================
 # 四、IconRail 类 (220px 宽侧边栏 — 精确还原预览)
@@ -521,7 +521,8 @@ class IconRail:
                 _dbg('导航栏', f'更新提示失败: {type(_e2).__name__}: {_e2}')
 
         def _干活():
-            self._dispatch(lambda: _完(_查()))
+            结果 = _查()
+            self._dispatch(lambda r=结果: _完(r))
 
         threading.Thread(target=_干活, name='update-check', daemon=True).start()
 

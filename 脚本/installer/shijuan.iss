@@ -16,6 +16,16 @@
   #define OutputDir "..\..\dist\installers"
 #endif
 
+; EditionSuffix: 公开版为空 ("")，本机全功能版为 "-local"
+#ifndef EditionSuffix
+  #define EditionSuffix ""
+#endif
+
+; ExtraExcludes: 默认按公开版口径剔除 站点适配_本地 与内置 站点配置.json (防手滑泄露私有适配器与站点模板)
+#ifndef ExtraExcludes
+  #define ExtraExcludes ",站点适配_本地\*,_internal\站点适配_本地\*,站点配置.json,_internal\站点配置.json"
+#endif
+
 #define MyAppName "拾卷"
 #define MyAppNameEn "Shijuan"
 #define MyAppPublisher "Shijuan Project"
@@ -50,7 +60,7 @@ WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
 OutputDir={#OutputDir}
-OutputBaseFilename=shijuan-v{#MyAppVersion}-x64-setup
+OutputBaseFilename=shijuan-v{#MyAppVersion}-x64{#EditionSuffix}-setup
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "compiler:Default.isl,ChineseSimplified.isl"
@@ -65,8 +75,8 @@ english.KeepUserDataNote=Uninstalling only removes program files; your downloade
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: checkedonce
 
 [Files]
-; PyInstaller --onedir 全量产物（排除构建期意外残留的用户数据与重复标记）
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "抓取结果\*,*.checkpoint.json,便携模式.flag,installed.flag,安装模式.flag"
+; PyInstaller --onedir 全量产物（排除构建期意外残留的用户数据、网站清单与重复标记；公开版同步排除 站点适配_本地）
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "抓取结果\*,*.checkpoint.json,网站清单.txt,便携模式.flag,installed.flag,安装模式.flag{#ExtraExcludes}"
 ; 写入安装模式标记，驱动 _path_utils.is_installed_mode() 走 %LOCALAPPDATA% 与 Documents\拾卷
 Source: "installed.flag"; DestDir: "{app}"; DestName: "installed.flag"; Flags: ignoreversion
 

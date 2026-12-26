@@ -7,6 +7,9 @@
     wix build -arch x64 -d Version=2.8.0 -d SourceDir=..\..\dist\拾卷 -o ..\..\dist\installers\shijuan-v2.8.0-x64.msi shijuan.wxs
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <?ifndef ExcludePrivate?>
+    <?define ExcludePrivate = "1" ?>
+  <?endif?>
   <Package
       Name="Shijuan"
       Manufacturer="Shijuan Project"
@@ -43,12 +46,15 @@
 
     <StandardDirectory Id="DesktopFolder" />
 
-    <!-- 程序本体: 递归收录 PyInstaller onedir 产物 -->
+    <!-- 程序本体: 递归收录分级暂存后的 PyInstaller onedir 产物
+         (目录级/私有资产过滤由 build_installer.py:_准备分级源目录() 在打包前确定性完成，
+          此处仅保留顶层单文件排除以避免 WiX v5 遇到不存在子目录触发 WIX8601 跳过全量收集) -->
     <ComponentGroup Id="ShijuanPayload" Directory="INSTALLFOLDER">
       <Files Include="$(var.SourceDir)\**">
         <Exclude Files="$(var.SourceDir)\便携模式.flag" />
         <Exclude Files="$(var.SourceDir)\installed.flag" />
         <Exclude Files="$(var.SourceDir)\安装模式.flag" />
+        <Exclude Files="$(var.SourceDir)\网站清单.txt" />
       </Files>
     </ComponentGroup>
 

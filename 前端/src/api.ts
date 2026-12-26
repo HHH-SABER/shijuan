@@ -7,6 +7,15 @@ export function getStoredToken(): string {
     } catch {
       // ignore storage failure
     }
+    // 读完立即从地址栏剥离 ?k=，避免无效令牌覆盖重填或泄露到历史记录/Referer
+    try {
+      params.delete('k')
+      const qs = params.toString()
+      const cleanUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`
+      window.history.replaceState(null, '', cleanUrl)
+    } catch {
+      // ignore history failure
+    }
     return fromUrl
   }
   try {

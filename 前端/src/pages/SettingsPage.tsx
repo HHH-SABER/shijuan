@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react'
-import { Check, Copy, FolderOpen, Languages, Monitor, Moon, Save, Sparkles, Sun } from 'lucide-react'
+import React, { useEffect, useRef, useState } from 'react'
+import { AlertTriangle, Check, Copy, FolderOpen, Languages, Monitor, Moon, Save, Sparkles, Sun } from 'lucide-react'
 import { apiFetch, openLocalFolder, pickLocalFolder } from '../api'
 import { Locale } from '../i18n'
 
@@ -41,24 +41,39 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [delay, setDelay] = useState<number>(pref.默认延迟 ?? 0.5)
   const [defaultEpub, setDefaultEpub] = useState<boolean>(Boolean(pref.默认导出EPUB))
   const [outputDir, setOutputDir] = useState<string>(String(pref.默认输出目录 || overview?.路径?.输出目录 || ''))
+  const [formDirty, setFormDirty] = useState(false)
   const [copied, setCopied] = useState(false)
   const [saving, setSaving] = useState(false)
+  const copyTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
-    const dir = String(overview?.偏好?.默认输出目录 || overview?.路径?.输出目录 || '')
+    if (formDirty || !overview) return
+    const p = overview.偏好 || {}
+    if (typeof p.默认线程 === 'number') setThreads(p.默认线程)
+    if (typeof p.默认延迟 === 'number') setDelay(p.默认延迟)
+    if (typeof p.默认导出EPUB === 'boolean') setDefaultEpub(p.默认导出EPUB)
+    const dir = String(p.默认输出目录 || overview?.路径?.输出目录 || '')
     if (dir) setOutputDir(dir)
-  }, [overview])
+  }, [overview, formDirty])
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+    }
+  }, [])
 
   async function savePrefs() {
     setSaving(true)
     try {
+      const safeThreads = Math.min(32, Math.max(1, Math.floor(Number.isFinite(threads) ? threads : 4)))
+      const safeDelay = Math.min(60, Math.max(0, Number.isFinite(delay) ? delay : 0))
       const prefPayload: Record<string, any> = {
         语言: locale,
         主题: theme,
         动效: motionEnabled,
         关闭行为: closeBehavior,
-        默认线程: Number(threads) || 4,
-        默认延迟: Math.max(0, Number(delay) || 0),
+        默认线程: safeThreads,
+        默认延迟: safeDelay,
         默认导出EPUB: defaultEpub,
       }
       if (isLocal && outputDir.trim()) {
@@ -68,6 +83,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         method: 'PUT',
         body: JSON.stringify({ 偏好: prefPayload }),
       })
+      setFormDirty(false)
       notify(t.common.saved, 'ok')
       onRefresh?.()
     } catch (err: any) {
@@ -80,7 +96,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   async function handlePickDefaultDir() {
     try {
       const chosen = await pickLocalFolder(outputDir)
-      if (chosen) setOutputDir(chosen)
+      if (chosen) {
+        setOutputDir(chosen)
+        setFormDirty(true)
+      }
     } catch (err: any) {
       notify(err?.message || 'Pick failed', 'err')
     }
@@ -92,7 +111,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     try {
       await navigator.clipboard.writeText(addr)
       setCopied(true)
-      setTimeout(() => setCopied(false), 1600)
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 1600)
     } catch {
       notify(addr, 'ok')
     }
@@ -216,7 +236,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               min={1}
               max={32}
               value={threads}
-              onChange={(e) => setThreads(Number(e.target.value))}
+              onChange={(e) => {
+                setThreads(Number(e.target.value))
+                setFormDirty(true)
+              }}
               className="w-full px-3 py-2 rounded-xl border font-mono"
               style={{ background: 'var(--bg)', borderColor: 'var(--border-strong)' }}
             />
@@ -229,7 +252,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               max={60}
               step={0.1}
               value={delay}
-              onChange={(e) => setDelay(Number(e.target.value))}
+              onChange={(e) => {
+                setDelay(Number(e.target.value))
+                setFormDirty(true)
+              }}
               className="w-full px-3 py-2 rounded-xl border font-mono"
               style={{ background: 'var(--bg)', borderColor: 'var(--border-strong)' }}
             />
@@ -243,7 +269,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <input
                 type="text"
                 value={outputDir}
-                onChange={(e) => setOutputDir(e.target.value)}
+                onChange={(e) => {
+                  setOutputDir(e.target.value)
+                  setFormDirty(true)
+                }}
                 className="flex-1 min-w-0 px-3 py-2 rounded-xl border font-mono"
                 style={{ background: 'var(--bg)', borderColor: 'var(--border-strong)' }}
               />
@@ -274,7 +303,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           <input
             type="checkbox"
             checked={defaultEpub}
-            onChange={(e) => setDefaultEpub(e.target.checked)}
+            onChange={(e) => {
+              setDefaultEpub(e.target.checked)
+              setFormDirty(true)
+            }}
             className="accent-[var(--accent)]"
           />
           <span>{t.settings.defaultEpub}</span>
@@ -321,17 +353,20 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               {copied ? t.common.copied : t.common.copy}
             </button>
           </div>
+          {overview?.远控?.地址提示 && (
+            <div
+              className="p-3 rounded-xl sm:col-span-2 flex items-start gap-2 font-sans"
+              style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{overview.远控.地址提示}</span>
+            </div>
+          )}
           {overview?.路径 && (
-            <>
-              <div className="p-3 rounded-xl sm:col-span-2" style={{ background: 'var(--surface-2)' }}>
-                <div style={{ color: 'var(--muted)' }}>{t.settings.outputDir}</div>
-                <div className="truncate mt-0.5">{overview.路径.输出目录}</div>
-              </div>
-              <div className="p-3 rounded-xl sm:col-span-2" style={{ background: 'var(--surface-2)' }}>
-                <div style={{ color: 'var(--muted)' }}>{t.settings.stateRoot}</div>
-                <div className="truncate mt-0.5">{overview.路径.状态根}</div>
-              </div>
-            </>
+            <div className="p-3 rounded-xl sm:col-span-2" style={{ background: 'var(--surface-2)' }}>
+              <div style={{ color: 'var(--muted)' }}>{t.settings.stateRoot}</div>
+              <div className="truncate mt-0.5">{overview.路径.状态根}</div>
+            </div>
           )}
         </div>
       </div>

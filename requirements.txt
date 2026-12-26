@@ -43,5 +43,8 @@ uvicorn[standard]>=0.30.0
 # 系统托盘 (关闭按钮 → 最小化到托盘; 纯 Python + Win32, 打包友好)
 pystray>=0.19.5
 
+# 现代桌面壳 (Windows 原生 WebView2 窗口, 可选; 缺失时自动回退系统 Edge/Chrome --app 模式)
+pywebview>=5.0; sys_platform == "win32"
+
 # ===== 打包工具（可选，仅在打 EXE 时使用）=====
 # pyinstaller>=6.0.0  # flet pack 内部会用，不手动装也可以

@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { RefreshCw, Search, Skull, Clock } from 'lucide-react'
 import { apiFetch } from '../api'
+import { Modal } from '../components/Modal'
 
 interface HistoryPageProps {
   t: any
@@ -13,35 +14,57 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({ t, notify }) => {
   const [history, setHistory] = useState<any[]>([])
   const [deadbooks, setDeadbooks] = useState<any[]>([])
   const [loading, setLoading] = useState(true)
+  const [pendingDelete, setPendingDelete] = useState<any | null>(null)
+  const reqSeqRef = useRef(0)
 
   async function loadAll(search = q) {
+    const seq = ++reqSeqRef.current
     setLoading(true)
     try {
       const [hRes, dRes] = await Promise.all([
         apiFetch(`/api/v1/admin/history?q=${encodeURIComponent(search)}`),
         apiFetch('/api/v1/admin/deadbooks'),
       ])
+      if (seq !== reqSeqRef.current) return
       setHistory(hRes.站点历史 || [])
       setDeadbooks(dRes.清单 || [])
     } catch (err: any) {
-      notify(err?.message || 'Load failed', 'err')
+      if (seq === reqSeqRef.current) {
+        notify(err?.message || 'Load failed', 'err')
+      }
     } finally {
-      setLoading(false)
+      if (seq === reqSeqRef.current) {
+        setLoading(false)
+      }
     }
   }
 
   useEffect(() => {
-    loadAll('')
-  }, [])
+    const timer = setTimeout(() => {
+      loadAll(q)
+    }, q ? 240 : 0)
+    return () => clearTimeout(timer)
+  }, [q])
 
-  async function handleDeadAction(key: string, action: 'ignore' | 'restore' | 'delete') {
+  function deadStatusLabel(status?: string): string {
+    if (status === '已忽略') return t.history.deadStatusIgnored
+    if (status === '已删除') return t.history.deadStatusDeleted
+    return t.history.deadStatusPending
+  }
+
+  async function handleDeadAction(d: any, action: 'ignore' | 'restore' | 'delete') {
     try {
-      await apiFetch('/api/v1/admin/deadbooks/action', {
+      const res = await apiFetch('/api/v1/admin/deadbooks/action', {
         method: 'POST',
-        body: JSON.stringify({ key, action }),
+        body: JSON.stringify({ key: d.键 || '', url: d.网址 || '', action }),
       })
+      if (res && res.ok === false) {
+        notify(res.error || 'Operation failed', 'err')
+        return
+      }
       notify('OK', 'ok')
-      loadAll()
+      setPendingDelete(null)
+      loadAll(q)
     } catch (err: any) {
       notify(err?.message || 'Error', 'err')
     }
@@ -85,7 +108,9 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({ t, notify }) => {
           </div>
           <button
             type="button"
-            onClick={() => loadAll()}
+            onClick={() => loadAll(q)}
+            aria-label={t.common.refresh}
+            title={t.common.refresh}
             className="p-2 rounded-xl border cursor-pointer"
             style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
           >
@@ -100,10 +125,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({ t, notify }) => {
             <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2" style={{ color: 'var(--muted)' }} />
             <input
               value={q}
-              onChange={(e) => {
-                setQ(e.target.value)
-                loadAll(e.target.value)
-              }}
+              onChange={(e) => setQ(e.target.value)}
               placeholder={t.common.searchPlaceholder}
               className="w-full pl-8 pr-3 py-1.5 rounded-xl border text-xs"
               style={{ background: 'var(--surface)', borderColor: 'var(--border-strong)' }}
@@ -153,24 +175,24 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({ t, notify }) => {
             </div>
           ) : (
             deadbooks.map((d, idx) => {
-              const key = d.网址 || d.键 || ''
+              const displayUrl = d.网址 || d.键 || ''
               return (
-                <div key={idx} className="card-surface rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div key={d.键 || idx} className="card-surface rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
                   <div className="min-w-0 space-y-0.5">
                     <div className="flex items-center gap-2">
                       <span className="px-2 py-0.5 rounded-full" style={{ background: 'var(--surface-2)', color: 'var(--warning)' }}>
-                        {d.状态 || '待确认'}
+                        {deadStatusLabel(d.状态)}
                       </span>
-                      <span className="font-semibold">{d.书名 || key}</span>
+                      <span className="font-semibold">{d.书名 || displayUrl}</span>
                     </div>
                     <div className="font-mono truncate" style={{ color: 'var(--muted)' }}>
-                      {key} · {d.原因 || d.类型 || ''}
+                      {displayUrl} · {d.原因 || d.类型 || ''}
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
-                      onClick={() => handleDeadAction(key, 'ignore')}
+                      onClick={() => handleDeadAction(d, 'ignore')}
                       className="px-2.5 py-1.5 rounded-lg cursor-pointer"
                       style={{ background: 'var(--surface-2)' }}
                     >
@@ -178,7 +200,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({ t, notify }) => {
                     </button>
                     <button
                       type="button"
-                      onClick={() => handleDeadAction(key, 'restore')}
+                      onClick={() => handleDeadAction(d, 'restore')}
                       className="px-2.5 py-1.5 rounded-lg cursor-pointer"
                       style={{ background: 'var(--surface-2)', color: 'var(--success)' }}
                     >
@@ -186,7 +208,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({ t, notify }) => {
                     </button>
                     <button
                       type="button"
-                      onClick={() => handleDeadAction(key, 'delete')}
+                      onClick={() => setPendingDelete(d)}
                       className="px-2.5 py-1.5 rounded-lg cursor-pointer"
                       style={{ background: 'var(--surface-2)', color: 'var(--danger)' }}
                     >
@@ -199,6 +221,37 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({ t, notify }) => {
           )}
         </div>
       )}
+
+      <Modal
+        open={Boolean(pendingDelete)}
+        onClose={() => setPendingDelete(null)}
+        title={t.history.confirmDeleteTitle}
+        subtitle={pendingDelete?.书名 || pendingDelete?.网址 || ''}
+        closeLabel={t.common.close}
+      >
+        <p className="text-xs leading-relaxed" style={{ color: 'var(--muted)' }}>
+          {t.history.confirmDeleteDesc}
+        </p>
+        <div className="flex justify-end gap-2 pt-2">
+          <button
+            type="button"
+            autoFocus
+            onClick={() => setPendingDelete(null)}
+            className="px-4 py-2 rounded-xl text-xs cursor-pointer"
+            style={{ background: 'var(--surface-2)' }}
+          >
+            {t.common.cancel}
+          </button>
+          <button
+            type="button"
+            onClick={() => pendingDelete && handleDeadAction(pendingDelete, 'delete')}
+            className="px-4 py-2 rounded-xl text-xs font-medium cursor-pointer"
+            style={{ background: 'var(--danger)', color: '#ffffff' }}
+          >
+            {t.history.deleteRecord}
+          </button>
+        </div>
+      </Modal>
     </div>
   )
 }

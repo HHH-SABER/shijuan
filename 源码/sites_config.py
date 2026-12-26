@@ -60,11 +60,19 @@ def validate_public_url(url):
     parsed = urlparse(url)
     if parsed.scheme not in ('http', 'https'):
         raise ValueError(f"仅允许 http/https 协议: {url}")
-    host = (parsed.hostname or '').lower()
+    host = (parsed.hostname or '').lower().rstrip('.')
     if not host:
         raise ValueError(f"URL 缺少 host: {url}")
-    if host == 'localhost' or host.endswith('.local') or host.endswith('.internal'):
+    if (host == 'localhost' or host.endswith('.localhost')
+            or host.endswith('.local') or host.endswith('.internal')):
         raise ValueError(f"禁止访问内网主机: {url}")
+    # 拒绝十进制/十六进制/八进制混淆 IPv4 字面量 (如 2130706433 / 0x7f000001 / 0177.0.0.1)
+    if re.fullmatch(r'(?:0x[0-9a-f]+|\d+)', host):
+        raise ValueError(f"禁止使用非标准数字主机地址: {url}")
+    _parts = host.split('.')
+    if len(_parts) <= 4 and all(re.fullmatch(r'(?:0x[0-9a-f]+|0[0-7]+|\d+)', p) for p in _parts):
+        if any((p.startswith('0') and len(p) > 1) for p in _parts):
+            raise ValueError(f"禁止使用八进制/十六进制 IP 地址: {url}")
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:

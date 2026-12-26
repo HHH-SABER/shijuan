@@ -286,12 +286,21 @@ def _load_cached_profile():
 
 
 def _save_profile(profile):
-    """缓存设备画像到 数据/速度画像.json (失败不影响主流程)"""
+    """原子缓存设备画像到 数据/速度画像.json (失败不影响主流程)"""
+    tmp = None
     try:
         _PROFILE_CACHE.parent.mkdir(parents=True, exist_ok=True)
-        _PROFILE_CACHE.write_text(
+        tmp = _PROFILE_CACHE.with_name(
+            f'{_PROFILE_CACHE.name}.tmp.{os.getpid()}.{threading.get_ident()}')
+        tmp.write_text(
             json.dumps(profile, ensure_ascii=False, indent=2), encoding='utf-8')
+        os.replace(tmp, _PROFILE_CACHE)
     except Exception as e:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass    # 刻意静默: 画像临时文件清理失败由下方 debug 日志统一留痕
         _debug(f'画像缓存写入失败: {e}')
 
 
