@@ -77,7 +77,7 @@ def _读版本号() -> str:
                     return ver
             except Exception as e:
                 _log.debug(f'读取版本.json失败 ({p}): {type(e).__name__}: {e}')
-    return '2.8.0'
+    return '2.9.0'
 
 
 def _取界面偏好全部() -> dict:
