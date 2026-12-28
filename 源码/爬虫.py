@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from 页面抓取 import 检查页面 as _检查页面, RESP_CACHE_MAX
 from 目录链接工具 import 绝对化链接 as _绝对化链接实现
 from 目录链接工具 import (_非章节页名,  # noqa: F401  (测试按 爬虫._非章节页名 引用, 显式再导出)
-                           _是非章节链接, _章节链接合正则,
+                           _是非章节链接, _是非章节功能路径, _章节链接合正则,
                             _找完整目录链接,
                             _目录列表可疑, _剔除非章节单条, _目录折叠提示,
                             _排版章节文本, _读txt缩进配置, _is_ad_line)
@@ -734,6 +734,20 @@ def _resolve_novel_paths(catalog_url):
                                 if path8:
                                     novel_path = f"/{path8.group(1)}/"
                                     _log.info(f"[路径提取] 模式8: 从URL提取小说路径 {novel_path}")
+                                else:
+                                    # 模式9: REST 风格字母数字/十六进制书号目录 (无扩展名、无尾斜杠或带尾斜杠)
+                                    # 如 /fiction/5fdc7fa36cb9b → /fiction/5fdc7fa36cb9b/
+                                    # 要求书号段同时含字母与数字 (6~32 位)，避免把 /novel/detail 等纯词路径误当书号
+                                    from urllib.parse import urlsplit as _path_urlsplit
+                                    _clean_p = (_path_urlsplit(catalog_url or '').path or '').rstrip('/')
+                                    path9 = re.search(
+                                        r'^(/[a-z][a-z0-9_-]{1,20})/((?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{6,32})$',
+                                        _clean_p,
+                                        re.I,
+                                    )
+                                    if path9:
+                                        novel_path = f"{path9.group(1)}/{path9.group(2)}/"
+                                        _log.info(f"[路径提取] 模式9: 从REST URL提取小说路径 {novel_path}")
 
     novel_path_alt = novel_path  # 对于其他网站，两种路径格式相同
 
@@ -1455,6 +1469,7 @@ class NovelSpider:
             solve_waf_captcha = None
 
         _MAX_WAF_ROUNDS = 4
+        _bare_403_retried = False
         for _round in range(_MAX_WAF_ROUNDS):
             # 1. WAF 图片验证码 (401/403/429 + __wafcaptcha 特征)
             if is_waf_captcha_page is not None and \
@@ -1533,6 +1548,31 @@ class NovelSpider:
             #    带 _wa_ 直接放行。UA 用 _fixed_ua (令牌 cookie 绑定 UA, 与第 2 关
             #    重试的 hdrs2 语义一致)。
             if response.status_code in (401, 403) and len(response.text) < 4096:
+                _body_lower = (response.text or '').lower()
+                _has_cookie_or_refresh = bool(
+                    (getattr(response, 'headers', None) or {}).get('Set-Cookie')
+                    or (getattr(response, 'headers', None) or {}).get('set-cookie')
+                    or 'http-equiv="refresh"' in _body_lower
+                    or "http-equiv='refresh'" in _body_lower
+                    or 'location.reload' in _body_lower
+                    or 'location.href' in _body_lower
+                )
+                # 硬 403 Forbidden（无 Set-Cookie、无跳转/刷新特征）最多重发 1 次即止损，
+                # 避免源站 IP 限流/封禁时每章死磕 4 轮把封禁加重并空耗数十分钟；
+                # 401 或带 cookie/refresh 的真实 WAF 质询保持原样多轮处理。
+                if response.status_code == 403 and not _has_cookie_or_refresh:
+                    if _bare_403_retried:
+                        _cnt = getattr(self, '_连续硬403', 0) + 1
+                        self._连续硬403 = _cnt
+                        if _cnt >= 3:
+                            _spd = getattr(self, '_speed_ctrl', None)
+                            if _spd is not None:
+                                _spd.note_risk('rate_limit')
+                            if _cnt == 3 or _cnt % 10 == 0:
+                                _log.info(f"[反爬] ⚠️ 连续 {_cnt} 次命中硬 403 Forbidden ({len(response.text)} 字节)，"
+                                          "疑似出口 IP 被源站限流/封禁，建议暂停后更换代理节点或降低并发重试")
+                        break
+                    _bare_403_retried = True
                 _log.info(f"[反爬检测] 状态 {response.status_code} 但 body 无已知反爬特征 "
                           f"({len(response.text)} 字节), 视为裸质询页, 1 秒后重发")
                 time.sleep(1)
@@ -1543,6 +1583,8 @@ class NovelSpider:
                 continue
 
             # 4. 未命中任何反爬层 → 拿到真实页面, 退出循环
+            if getattr(response, 'status_code', 0) != 403:
+                self._连续硬403 = 0
             break
         for retry in range(4):
             raw = response.content
@@ -2479,7 +2521,7 @@ class NovelSpider:
                                     轮次='chapter_selectors', href=href,
                                     text=link.get_text().strip(),
                                     novel_path=novel_path, novel_path_alt=novel_path_alt)
-                        if _决 is True or (_决 is None and novel_path and novel_path in href):
+                        if _决 is True or (_决 is None and novel_path and novel_path in href and not _是非章节功能路径(href)):
                             relevant_links.append(link)
                     
                     if relevant_links:
@@ -2516,7 +2558,7 @@ class NovelSpider:
                                         轮次='simple_selectors', href=href,
                                         text=link.get_text().strip(),
                                         novel_path=novel_path, novel_path_alt=novel_path_alt)
-                            if _决 is True or (_决 is None and novel_path and novel_path in href):
+                            if _决 is True or (_决 is None and novel_path and novel_path in href and not _是非章节功能路径(href)):
                                 relevant_links.append(link)
                         
                         if relevant_links:
@@ -2588,7 +2630,7 @@ class NovelSpider:
                                         novel_path=novel_path, novel_path_alt=novel_path_alt)
                             if _决 is True:
                                 path_match = True
-                            elif _决 is None and novel_path and novel_path in href:
+                            elif _决 is None and novel_path and novel_path in href and not _是非章节功能路径(href):
                                 path_match = True
                             
                             if path_match:

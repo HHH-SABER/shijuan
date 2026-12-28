@@ -44,6 +44,24 @@ def _是非章节链接(href: str, 含index前缀: bool = False) -> bool:
     return bool(含index前缀 and '/index_' in href)
 
 
+def _是非章节功能路径(href: str) -> bool:
+    """判断链接路径是否落在站点功能区（作者认领/登录/用户中心/搜索/评论等）。
+
+    典型误判案例：书页 URL 为 `/books/797538`（novel_path='797538'），页面上
+    「申请」按钮链接为 `/author/claims?book_no=797538`。因 URL 恰好含书号，
+    通用选择器会把它当成全书唯一章节并提前截断后续扁平章节兜底。
+    """
+    if not href:
+        return False
+    from urllib.parse import urlsplit
+    path = (urlsplit(href.strip()).path or '').lower()
+    if not path:
+        return False
+    if not path.startswith('/'):
+        path = '/' + path
+    return any(path == bad or path.startswith(bad + '/') for bad in _非章节路径前缀)
+
+
 def _章节链接合正则(href: str, 站点正则: str) -> bool:
     """站点表声明了 `chapter_url_regex` 时, 章节链接**必须**匹配它 (2026-10-13)。
 
@@ -131,6 +149,7 @@ _非章节路径前缀 = frozenset((
     '/category', '/login', '/register', '/bookcase', '/bookshelf', '/trace',
     '/history', '/down', '/download', '/txt', '/comment', '/comments',
     '/review', '/reviews', '/search', '/top', '/rank',
+    '/claim', '/claims', '/report', '/feedback', '/share',
 ))
 _优先章节前缀词 = ('read', 'chapter', 'chapters', 'volume', 'vol', 'files', 'book', 'novel', 'html', 'view', 'show')
 _跨前缀导航精确词 = frozenset((

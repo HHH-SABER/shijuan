@@ -316,6 +316,25 @@ class Test单步内联AJAX与同域翻页(unittest.TestCase):
         finally:
             sp.close()
 
+    def test_硬403无质询特征最多重发一次即止损(self):
+        with patch('os.path.isfile', return_value=False):
+            sp = 爬虫.NovelSpider('https://ban.example')
+        sp._反爬检测器 = None
+        try:
+            r403 = _make_resp(status=403, text='<html><title>403 Forbidden</title><body>403</body></html>', url='https://ban.example/1.html')
+            r403.headers = {'Content-Type': 'text/html'}
+            with patch.object(sp, '_发GET带系统代理回退', return_value=r403), \
+                 patch.object(sp.session, 'get', return_value=r403) as mock_retry, \
+                 patch('爬虫.validate_public_url'), \
+                 patch('爬虫.time.sleep'):
+                res = sp._get_with_js_challenge_impl('https://ban.example/1.html')
+            self.assertEqual(res.status_code, 403)
+            # 硬 403 仅补发 1 次，不会在 WAF 循环里连刷 4 轮
+            self.assertEqual(mock_retry.call_count, 1)
+            self.assertEqual(getattr(sp, '_连续硬403', 0), 1)
+        finally:
+            sp.close()
+
 
 if __name__ == '__main__':
     unittest.main()

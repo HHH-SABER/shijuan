@@ -234,6 +234,64 @@ class TestGuard盾与扁平章节与分页缓存(unittest.TestCase):
             ],
         )
 
+    def test_REST十六进制书号目录路径推断与章节提取(self):
+        from 爬虫 import _resolve_novel_paths
+
+        cat_url = "https://www.example.com/fiction/5fdc7fa36cb9b"
+        np, _ = _resolve_novel_paths(cat_url)
+        self.assertEqual(np, "/fiction/5fdc7fa36cb9b/")
+        # 纯英文普通路径不应被误判为 REST 书号
+        np_plain, _ = _resolve_novel_paths("https://www.example.com/novel/detail")
+        self.assertEqual(np_plain, "")
+
+        html = """
+        <html><body>
+          <a href="/login?return=%2Ffiction%2F5fdc7fa36cb9b">登录</a>
+          <a href="/fiction/5fdc7fa36cb9b/1">1.第一章 启程</a>
+          <a href="/fiction/5fdc7fa36cb9b/2">2.第二章 归途</a>
+          <a href="/fiction/5fdc7fa36cb9b/3">3.第三章 尾声</a>
+        </body></html>
+        """
+        spider = NovelSpider("https://www.example.com")
+        try:
+            with mock.patch.object(spider, "_parse_catalog_by_site", return_value=None):
+                chaps = spider.get_chapter_list(cat_url, sort_chapters=True, _预渲染HTML=html)
+            self.assertEqual(len(chaps), 3)
+            self.assertTrue(all("/fiction/5fdc7fa36cb9b/" in c["url"] for c in chaps))
+        finally:
+            spider.close()
+
+    def test_拦截作者认领功能路径并落入扁平章节全量提取(self):
+        html = """
+        <html><body>
+          <a href="/author/claims?book_no=797538">申请</a>
+          <a href="/read/89006197">开始阅读</a>
+          <a href="/read/89006197">第01章 序幕</a>
+          <a href="/read/18456309">第02章 冲突</a>
+          <a href="/read/32178637">第03章 结局</a>
+        </body></html>
+        """
+        spider = NovelSpider("https://www.example.com")
+        try:
+            with mock.patch.object(spider, "_parse_catalog_by_site", return_value=None):
+                chaps = spider.get_chapter_list(
+                    "https://www.example.com/books/797538",
+                    sort_chapters=True,
+                    _预渲染HTML=html,
+                )
+            self.assertEqual(len(chaps), 3)
+            self.assertFalse(any("/author/claims" in c["url"] for c in chaps))
+            self.assertEqual(
+                [c["url"] for c in chaps],
+                [
+                    "https://www.example.com/read/89006197",
+                    "https://www.example.com/read/18456309",
+                    "https://www.example.com/read/32178637",
+                ],
+            )
+        finally:
+            spider.close()
+
 
 class TestSPA正文兜底与代理直连重试(unittest.TestCase):
     """验证 SPA 无 JS 壳识别合规护栏、正文渲染兜底触发、以及 JS 盾代理超时直连重试。"""
