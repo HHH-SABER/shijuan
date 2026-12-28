@@ -466,11 +466,12 @@ def main():
     # 环境变量 WBC_SKIP_CLEAN=1 时跳过目录删除 (dist 被进程占用/沙箱拦截时用;
     # PyInstaller --noconfirm 会覆盖 dist 内同名 EXE)
     dist = os.path.join(ROOT, "dist")
+    exe_name = "拾卷"
     # --- 预检 (2026-10-06): 目标 EXE 是否被"正在运行的程序"占用 ---
     # 旧行为: PyInstaller 跑到最后一步 os.remove(dist/xxx.exe) 才抛裸
     #   PermissionError: [WinError 5] 拒绝访问, 前面的解包/分析全白跑 (约 70s),
     #   且报错完全看不出"是程序还开着"。这里提前用"能否以写方式打开"判定并给人话提示。
-    for 目标exe in (os.path.join(dist, "拾卷.exe"), os.path.join(dist, "拾卷", "拾卷.exe")):
+    for 目标exe in (os.path.join(dist, f"{exe_name}.exe"), os.path.join(dist, exe_name, f"{exe_name}.exe")):
         if os.path.isfile(目标exe):
             try:
                 with open(目标exe, "r+b"):
@@ -494,7 +495,6 @@ def main():
     script_path = os.path.join(
         ROOT, "源码", "desktop_shell.py" if _args.ui == "modern" else "gui_app.py"
     )
-    exe_name    = "拾卷"
     # 关键：把 Flet client 打进 EXE（仅 --ui flet）
     # 同时把站点配置、验证码配置与现代 Web 前端产物打进去
     flet_client_dir = VIEW_DIR   # 缓存统一取上方解析结果 (支持 FLET_CACHE_DIR 重定向)
