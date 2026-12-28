@@ -78,40 +78,51 @@ def _章节链接合正则(href: str, 站点正则: str) -> bool:
 
 
 def 提取候选书号(catalog_url: str) -> str:
-    """从目录页或章节页 URL 路径段提取最具代表性的数字书号 (供跨前缀同书章节匹配)。
+    """从目录页或章节页 URL 路径段或查询参数提取最具代表性的数字书号 (供跨前缀同书章节匹配)。
 
     规则:
       - 如 `/index/73/73830/` → 取末段 `73830` (而非桶目录 `73`);
       - 如 `/bookpage/64804/` → 取 `64804`;
       - 如 `/files/72439/17666003.html` (末段为章节文件且倒数第二段为数字书号) → 取 `72439`;
-      - 如 `/book/12345.html` → 取 `12345`。
+      - 如 `/book/12345.html` → 取 `12345`;
+      - 如 `/m/chapter.php?id=1285` (路径无数字书号、书号在查询参数中) → 取 `1285`。
     """
-    from urllib.parse import urlsplit
-    path = urlsplit(catalog_url or '').path or ''
+    from urllib.parse import parse_qs, urlsplit
+    sp = urlsplit(catalog_url or '')
+    path = sp.path or ''
     raw_segs = [s for s in path.split('/') if s]
-    if not raw_segs:
-        return ''
-    # 情况 A: 末段是带扩展名的数字章节文件且倒数第二段是数字书号 (如 /files/72439/17666003.html)
-    # 注意: 若倒数第二段只是 1~2 位分桶目录而末段本身是 ≥3 位数字书号 (如 /index/73/73830.html),
-    # 应取末段书号而非桶目录!
-    last_is_file = bool(re.search(r'\.(?:html?|php|aspx?)$', raw_segs[-1], re.I))
-    last_stem = re.sub(r'\.(?:html?|php|aspx?)$', '', raw_segs[-1], flags=re.I)
-    if last_is_file and len(raw_segs) >= 2 and re.fullmatch(r'\d{2,}', raw_segs[-2]):
-        prev_seg = raw_segs[-2]
-        if len(prev_seg) <= 2 and re.fullmatch(r'\d{3,}', last_stem):
-            return last_stem
-        return prev_seg
-    # 情况 B: 清洗扩展名后取最右侧 ≥3 位纯数字段 (优先书号而非 1~2 位分类/页码桶)
-    cleaned = [re.sub(r'\.(?:html?|php|aspx?)$', '', s, flags=re.I) for s in raw_segs]
-    for seg in reversed(cleaned):
-        if re.fullmatch(r'\d{3,}', seg):
-            return seg
-        m = re.search(r'(\d{3,})', seg)
-        if m:
-            return m.group(1)
-    for seg in reversed(cleaned):
-        if re.fullmatch(r'\d{2,}', seg):
-            return seg
+    if raw_segs:
+        # 情况 A: 末段是带扩展名的数字章节文件且倒数第二段是数字书号 (如 /files/72439/17666003.html)
+        # 注意: 若倒数第二段只是 1~2 位分桶目录而末段本身是 ≥3 位数字书号 (如 /index/73/73830.html),
+        # 应取末段书号而非桶目录!
+        last_is_file = bool(re.search(r'\.(?:html?|php|aspx?)$', raw_segs[-1], re.I))
+        last_stem = re.sub(r'\.(?:html?|php|aspx?)$', '', raw_segs[-1], flags=re.I)
+        if last_is_file and len(raw_segs) >= 2 and re.fullmatch(r'\d{2,}', raw_segs[-2]):
+            prev_seg = raw_segs[-2]
+            if len(prev_seg) <= 2 and re.fullmatch(r'\d{3,}', last_stem):
+                return last_stem
+            return prev_seg
+        # 情况 B: 清洗扩展名后取最右侧 ≥3 位纯数字段 (优先书号而非 1~2 位分类/页码桶)
+        cleaned = [re.sub(r'\.(?:html?|php|aspx?)$', '', s, flags=re.I) for s in raw_segs]
+        for seg in reversed(cleaned):
+            if re.fullmatch(r'\d{3,}', seg):
+                return seg
+            m = re.search(r'(\d{3,})', seg)
+            if m:
+                return m.group(1)
+        for seg in reversed(cleaned):
+            if re.fullmatch(r'\d{2,}', seg):
+                return seg
+    # 情况 C: 查询参数中的书号 (?id=1285 / ?bookid=1285 / ?aid=1285 等)
+    if sp.query:
+        qs = parse_qs(sp.query)
+        qs_lower = {k.lower(): v for k, v in qs.items()}
+        for key in ('bookid', 'book_id', 'novelid', 'novel_id', 'aid', 'bid', 'nid', 'id'):
+            vals = qs_lower.get(key) or []
+            for v in vals:
+                v = (v or '').strip()
+                if re.fullmatch(r'\d{2,}', v):
+                    return v
     return ''
 
 
@@ -144,62 +155,64 @@ def 智能提取同书章节链接(page_soup, catalog_url: str, base_url: str,
       - 按 `(前缀, 书号)` 聚类, 选最优章节簇并去重保序返回 `[{'title', 'url'}, ...]`。
     """
     from urllib.parse import urljoin, urlsplit
-    book_id = 提取候选书号(catalog_url)
-    if not book_id or page_soup is None:
+    if page_soup is None:
         return []
+    book_id = 提取候选书号(catalog_url)
 
     cur_split = urlsplit(catalog_url or base_url or '')
     cur_host = (cur_split.netloc or '').lower()
     cur_norm = (catalog_url or '').rstrip('/')
-    # 匹配 /<可选前缀>/<book_id>/<章节段> (允许前缀为空如 /<book_id>/<chap>.html)
-    pat = re.compile(
-        rf'^(?P<prefix>(?:/[^/]+)*)/{re.escape(book_id)}/(?P<rest>[^/?#]+(?:\.[^/?#]+)?)/?$'
-    )
-
     clusters: dict = {}
-    for a in page_soup.find_all('a', href=True):
-        href = (a.get('href') or '').strip()
-        if not href or href.startswith(('javascript:', '#', 'mailto:', 'tel:')):
-            continue
-        text = ' '.join((a.get_text() or '').split())
-        if len(text) < 2:
-            continue
-        compact = re.sub(r'\s+', '', text)
-        if compact in _跨前缀导航精确词 or any(w in text for w in ('正序', '倒序', '切换')):
-            continue
+    if book_id:
+        # 匹配 /<可选前缀>/<book_id>/<章节段> (允许前缀为空如 /<book_id>/<chap>.html)
+        pat = re.compile(
+            rf'^(?P<prefix>(?:/[^/]+)*)/{re.escape(book_id)}/(?P<rest>[^/?#]+(?:\.[^/?#]+)?)/?$'
+        )
 
-        abs_url = urljoin(catalog_url or base_url or '', href)
-        sp = urlsplit(abs_url)
-        if sp.scheme not in ('http', 'https'):
-            continue
-        if cur_host and sp.netloc.lower() != cur_host:
-            continue
-        if abs_url.rstrip('/') == cur_norm:
-            continue
-        if _是非章节链接(abs_url, 含index前缀=True):
-            continue
-        if 章节正则 and not _章节链接合正则(abs_url, 章节正则):
-            continue
+        for a in page_soup.find_all('a', href=True):
+            href = (a.get('href') or '').strip()
+            if not href or href.startswith(('javascript:', '#', 'mailto:', 'tel:')):
+                continue
+            text = ' '.join((a.get_text() or '').split())
+            if len(text) < 2:
+                continue
+            compact = re.sub(r'\s+', '', text)
+            if compact in _跨前缀导航精确词 or any(w in text for w in ('正序', '倒序', '切换')):
+                continue
 
-        m = pat.match(sp.path or '')
-        if not m:
-            continue
-        prefix = (m.group('prefix') or '').lower()
-        rest = (m.group('rest') or '').lower()
-        if any(prefix == bad or prefix.startswith(bad + '/') for bad in _非章节路径前缀):
-            continue
-        # 过滤常见非章节子页 (如 /book/12345/info.html, /book/12345/index.html)
-        if rest in ('index.html', 'index.htm', 'info.html', 'list.html', 'all.html', 'dir.html', 'mulu.html'):
-            continue
+            abs_url = urljoin(catalog_url or base_url or '', href)
+            sp = urlsplit(abs_url)
+            if sp.scheme not in ('http', 'https'):
+                continue
+            if cur_host and sp.netloc.lower() != cur_host:
+                continue
+            if abs_url.rstrip('/') == cur_norm:
+                continue
+            if _是非章节链接(abs_url, 含index前缀=True):
+                continue
+            if 章节正则 and not _章节链接合正则(abs_url, 章节正则):
+                continue
 
-        bucket = clusters.setdefault(prefix, [])
-        bucket.append({'title': text, 'url': abs_url})
+            m = pat.match(sp.path or '')
+            if not m:
+                continue
+            prefix = (m.group('prefix') or '').lower()
+            rest = (m.group('rest') or '').lower()
+            if any(prefix == bad or prefix.startswith(bad + '/') for bad in _非章节路径前缀):
+                continue
+            # 过滤常见非章节子页 (如 /book/12345/info.html, /book/12345/index.html)
+            if rest in ('index.html', 'index.htm', 'info.html', 'list.html', 'all.html', 'dir.html', 'mulu.html'):
+                continue
+
+            bucket = clusters.setdefault(prefix, [])
+            bucket.append({'title': text, 'url': abs_url})
 
     if not clusters:
-        # 梯队 2: 扁平章节 URL 簇兜底 (站点目录为 /books/<book_id>, 但章节为扁平 /read/<chap_id> 不含书号)
+        # 梯队 2: 扁平章节 URL 簇兜底 (目录为 /books/<id> 或 /m/chapter.php?id=<id>,
+        # 章节为扁平 /read/<cid> 或 /m/read-<cid>.html 不含书号)
         # 严格护栏: 仅认常见阅读前缀 + 纯数字章 ID + 至少 3 章且 ≥60% 标题带明确章节序号特征
         flat_pat = re.compile(
-            r'^/(?P<prefix>read|chapter|chapters|view|article|section|part|c|p)/(?P<cid>\d+)(?:\.html?)?$',
+            r'^(?P<dir>(?:/[^/]+){0,2}?)/(?P<prefix>read|chapter|chapters|view|article|section|part|c|p)[/_-](?P<cid>\d+)(?:\.html?)?$',
             re.I,
         )
         chap_cue = re.compile(
@@ -231,7 +244,11 @@ def 智能提取同书章节链接(page_soup, catalog_url: str, base_url: str,
             fm = flat_pat.match(sp.path or '')
             if not fm:
                 continue
-            flat_clusters.setdefault('/' + fm.group('prefix').lower(), []).append({'title': text, 'url': abs_url})
+            fdir = (fm.group('dir') or '').lower()
+            if fdir and any(fdir == bad or fdir.startswith(bad + '/') for bad in _非章节路径前缀):
+                continue
+            fkey = f"{fdir}/{fm.group('prefix').lower()}"
+            flat_clusters.setdefault(fkey, []).append({'title': text, 'url': abs_url})
 
         best_flat = []
         for fprefix, frows in flat_clusters.items():

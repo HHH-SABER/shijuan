@@ -204,6 +204,36 @@ class TestGuard盾与扁平章节与分页缓存(unittest.TestCase):
         self.assertEqual(len(page2_calls), 1)
         self.assertFalse(page2_calls[0][1], "目录分页子页不应强睡 3 秒")
 
+    def test_查询参数目录提取书号与移动端连字符扁平章节(self):
+        from 目录链接工具 import 提取候选书号, 智能提取同书章节链接
+
+        cat_url = "https://www.example.com/m/chapter.php?id=1285"
+        self.assertEqual(提取候选书号(cat_url), "1285")
+        html = """
+        <html><body>
+          <a href="index.php">首页</a>
+          <a href="/m/chapter.php?p=1&amp;id=1285&amp;ob=asc">正序</a>
+          <ul class="list">
+            <li><a href="read-9103.html">第03章 山谷夜雨</a></li>
+            <li><a href="read-9102.html">第02章 迷雾初现</a></li>
+            <li><a href="read-9101.html">第01章 启程之日</a></li>
+          </ul>
+          <a href="book-1285.html">推荐书A</a>
+          <a href="https://ads.other.test/go">广告</a>
+        </body></html>
+        """
+        soup = BeautifulSoup(html, "lxml")
+        chaps = 智能提取同书章节链接(soup, cat_url, "https://www.example.com")
+        self.assertEqual(len(chaps), 3)
+        self.assertEqual(
+            [c["url"] for c in chaps],
+            [
+                "https://www.example.com/m/read-9103.html",
+                "https://www.example.com/m/read-9102.html",
+                "https://www.example.com/m/read-9101.html",
+            ],
+        )
+
 
 class TestSPA正文兜底与代理直连重试(unittest.TestCase):
     """验证 SPA 无 JS 壳识别合规护栏、正文渲染兜底触发、以及 JS 盾代理超时直连重试。"""

@@ -733,11 +733,13 @@ class NovelSpider:
         self._temp_sessions = []             # 并发 worker 的线程级 Session (close 时统一释放)
         self._temp_sessions_lock = threading.Lock()
         self.session = self._main_session
-        # 默认直连: 忽略系统/环境代理。Windows 系统代理若指向已关闭的代理软件
-        # (如 127.0.0.1:12334) 会导致所有请求 ProxyError; 小说站国内直连即可。
-        # 确需代理时, 在 captcha_config.json 的 request_proxy 字段显式配置
-        # (如 "http://127.0.0.1:7890"), 仅对该字段指定的代理生效。
+        # 默认直连: 忽略系统/环境代理，防止残留死代理导致国内站 ProxyError。
+        # 若显式配置了代理池或 request_proxy 则优先使用显式代理；
+        # 若未显式配置且直连发生超时/阻断，请求层会自动极速探活系统代理并按域回退记忆。
         self.session.trust_env = False
+        self._代理池 = None
+        self._当前代理 = ''
+        self._有显式代理 = False
         # ===== TLS 证书校验 (P1-1 修复) =====
         # 默认开启校验 (verify=True), 防中间人篡改抓取内容。
         # 个别站点证书链有问题时, 在 captcha_config.json 显式配置
@@ -770,6 +772,7 @@ class NovelSpider:
                             self._代理池 = _px
                             self._当前代理 = _pool_proxy.replace('http://', '') \
                                 .replace('https://', '')
+                            self._有显式代理 = True
                             _log.debug(f'[代理池] 使用代理 {_pd["http"]} (池内 {len(_px)} 个)')
                         else:
                             self._代理池 = None
@@ -779,10 +782,12 @@ class NovelSpider:
                         _rp = _cfg.get('request_proxy') or ''
                         if _rp:
                             self.session.proxies.update({'http': _rp, 'https': _rp})
+                            self._有显式代理 = True
                 except Exception:
                     _rp = _cfg.get('request_proxy') or ''
                     if _rp:
                         self.session.proxies.update({'http': _rp, 'https': _rp})
+                        self._有显式代理 = True
                 if _cfg.get('disable_tls_verify') is True:
                     self.session.verify = False
                     self._tls_verify_disabled = True
@@ -794,6 +799,20 @@ class NovelSpider:
                 _app_log.debug('爬虫', f'captcha_config.json 读取/解析失败, 使用默认直连+校验: {e}')
             except Exception as e:
                 _log.debug(f'裸 except 吞异常: {type(e).__name__}')
+        # 无显式代理时，若同进程之前已验证该域名需走系统代理，启动即继承，免再次等待直连超时
+        if not self._有显式代理 and base_url:
+            try:
+                import 代理池 as _proxypool
+                _cached_sys = _proxypool.取域系统代理(base_url)
+                if _cached_sys:
+                    _alive_sys = _proxypool.获取可用系统代理()
+                    if _alive_sys:
+                        self._main_session.proxies.update(_alive_sys)
+                        _log.info(f"[系统代理] 复用已记住的域名系统代理: {base_url} -> {_alive_sys.get('https') or _alive_sys.get('http')}")
+                    else:
+                        _proxypool.清除域系统代理(base_url)
+            except Exception as _e_sp:
+                _log.debug(f'裸 except 吞异常: {type(_e_sp).__name__}: {_e_sp}')
         self.ua = _取UA引擎()
         # 固定 UA (会话内不变): ① WAF 验证码放行 cookie 与 UA 绑定, 每次随机 UA
         # 会导致验证码白过; ② 固定 UA 更接近真实浏览器, 降低反爬触发率
@@ -1180,21 +1199,87 @@ class NovelSpider:
             _log.debug(f'裸 except 吞异常: {type(e).__name__}')
         return response
 
+    def _发GET带系统代理回退(self, url, headers=None, timeout=15):
+        """发起 GET 请求；无显式代理且直连超时/阻断时，自动探活并按域回退系统代理。
+
+        策略:
+        1. 显式配置了代理池或 request_proxy 时，严格走显式代理（保持既有行为不变）；
+        2. 未配置显式代理时默认直连；若进程级缓存已记住该域走系统代理则直接同步使用；
+        3. 直连触发 ConnectionError / Timeout 时，先 150ms TCP 探活系统代理：
+           - 代理存活：用系统代理重试一次，成功即按域记住并同步到主/当前 Session；
+           - 代理重试亦失败：标记该域短冷却并抛出原异常，不让真死站翻倍等待；
+           - 代理未运行：立即抛出原异常（<1ms 拒绝，绝不引入死代理 ProxyError）；
+        4. 已切系统代理的域名若中途代理断流/关闭：清除域名缓存与 Session 代理后抛异常。
+        """
+        import 代理池 as _proxypool
+
+        has_explicit = bool(getattr(self, '_有显式代理', False))
+        # 若其他线程或同进程刚探通该域的系统代理，当前 Session 尚未挂上时自动同步
+        if not has_explicit and not getattr(self.session, 'proxies', None):
+            cached = _proxypool.取域系统代理(url)
+            if cached:
+                self.session.proxies.update(cached)
+                if getattr(self, '_main_session', None) is not None and not self._main_session.proxies:
+                    self._main_session.proxies.update(cached)
+
+        using_sys_proxy = (not has_explicit) and bool(getattr(self.session, 'proxies', None))
+        try:
+            response = self.session.get(url, headers=headers, timeout=timeout)
+        except (requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout) as _conn_err:
+            # 1) 显式代理池连接失败 → 反馈代理池降权
+            if has_explicit:
+                self._代理失败反馈()
+                raise
+            # 2) 正在走系统代理却连接失败（例如代理软件中途退出）→ 清缓存防死锁
+            if using_sys_proxy:
+                _proxypool.清除域系统代理(url, 失效探活缓存=True)
+                _proxypool.标记域系统代理失败(url)
+                try:
+                    self.session.proxies.clear()
+                    if getattr(self, '_main_session', None) is not None:
+                        self._main_session.proxies.clear()
+                except Exception as _e_clr:
+                    _log.debug(f'裸 except 吞异常: {type(_e_clr).__name__}: {_e_clr}')
+                raise
+            # 3) 直连超时/阻断 → 探活并尝试系统代理回退（冷却期内跳过防死站翻倍等）
+            if _proxypool.域系统代理冷却中(url):
+                raise
+            sys_proxies = _proxypool.获取可用系统代理()
+            if not sys_proxies:
+                raise
+            _proxy_show = sys_proxies.get('https') or sys_proxies.get('http') or ''
+            _log.info(f"[系统代理] 直连失败({type(_conn_err).__name__})，探测到系统代理 {_proxy_show} 可用，自动切代理重试: {url}")
+            try:
+                response = self.session.get(
+                    url, headers=headers, timeout=timeout, proxies=sys_proxies
+                )
+            except (requests.exceptions.ConnectionError,
+                    requests.exceptions.Timeout) as _proxy_err:
+                _proxypool.标记域系统代理失败(url)
+                _log.info(f"[系统代理] 代理重试仍失败({type(_proxy_err).__name__})，保留原连接异常: {url}")
+                raise _conn_err from _proxy_err
+            # 代理重试成功 → 按域记住，并同步到当前 Session 与主 Session（供并发 worker 继承）
+            _proxypool.记住域系统代理(url, sys_proxies)
+            try:
+                self.session.proxies.update(sys_proxies)
+                if getattr(self, '_main_session', None) is not None:
+                    self._main_session.proxies.update(sys_proxies)
+            except Exception as _e_upd:
+                _log.debug(f'裸 except 吞异常: {type(_e_upd).__name__}: {_e_upd}')
+            _log.info(f"[系统代理] ✅ 已通过系统代理 {_proxy_show} 连通并记住该域名策略 (HTTP {getattr(response, 'status_code', '?')})")
+            return response
+
+        # 成功 → 代理池失败计数清零 (使代理池能自愈; 无代理时零开销)
+        self._代理成功反馈()
+        return response
+
     def _get_with_js_challenge_impl(self, url, headers=None, timeout=15):
         """_get_with_js_challenge 的实际请求逻辑 (缓存包装层见上)"""
         validate_public_url(url)  # 安全校验: 仅允许公网 http/https
         _t0 = time.time()
         challenge_markers = ['ge_js_validator', 'window.location.reload']
-        try:
-            response = self.session.get(url, headers=headers, timeout=timeout)
-        except (requests.exceptions.ConnectionError,
-                requests.exceptions.Timeout) as _conn_err:
-            # M10: 走代理时连接级失败 → 反馈代理池 (降权/冷却/解除域绑定),
-            # 旧实现 mark_failed 全项目零调用, 坏代理永久"健康"
-            self._代理失败反馈()
-            raise
-        # 成功 → 代理池失败计数清零 (使代理池能自愈; 无代理时零开销)
-        self._代理成功反馈()
+        response = self._发GET带系统代理回退(url, headers=headers, timeout=timeout)
         # ---- 反爬机制自动识别 (限频退避 / UA轮换; WAF验证码/JS挑战交给下方执行器) ----
         # 检测器基于状态码+响应头+body特征通用识别, 命中即打印结构化日志并动态调整策略
         if self._反爬检测器 is not None:
@@ -1241,8 +1326,10 @@ class NovelSpider:
                     if self._引擎管理器 is not None:
                         _log.info(f"[反爬] 命中 {结果.机制}, 尝试成熟反爬库引擎重发...")
                         _任务事件.发布('反爬', 机制=结果.机制)      # U19 结构化事件
+                        _cur_proxies = dict(self.session.proxies) if getattr(self.session, 'proxies', None) else None
                         引擎响应 = self._引擎管理器.请求(
-                            url, headers=headers, timeout=timeout, 机制=结果.机制)
+                            url, headers=headers, timeout=timeout, 机制=结果.机制,
+                            proxies=_cur_proxies)
                         if 引擎响应 is not None:
                             if 引擎响应.成功:
                                 self._引擎统计[引擎响应.引擎] = \
@@ -2171,6 +2258,10 @@ class NovelSpider:
             # 优先复用本次探测已拉取的 soup (含 _预渲染HTML / 跳转后目录页 / 多页分页缓存)
             if page_url in prefetched_soups:
                 page_soup = prefetched_soups[page_url]
+            elif page_url == effective_catalog_url and self._目录页为空 and not catalog_link:
+                # 首页 inspect_page 已 3/3 失败返回空页：避免对同一不可达 URL 再重复睡 3s + 3 次超时
+                _log.info("[目录解析] 首页目录页为空且未跳转，跳过同一 URL 的重复抓取")
+                page_soup = soup
             else:
                 page_soup = self.inspect_page(page_url, polite_delay=(_pidx == 0))
 
@@ -4265,7 +4356,7 @@ class NovelSpider:
                     _配额 = _spd0.current_delay() if _spd0 is not None else 0.0
                     time.sleep(_单页等待秒(_配额))
                     
-                    response = self.session.get(current_url, headers=headers, timeout=15)
+                    response = self._发GET带系统代理回退(current_url, headers=headers, timeout=15)
 
                     # 检查状态码
                     if response.status_code == 404:
@@ -4302,7 +4393,7 @@ class NovelSpider:
                                 self.session.cookies.set(ck_name.strip(), ck_val.strip())
                                 _log.info(f"[反爬检测] 已设置cookie: {ck_name.strip()}")
                             time.sleep(2)
-                        response = self.session.get(current_url, headers=headers, timeout=15)
+                        response = self._发GET带系统代理回退(current_url, headers=headers, timeout=15)
 
                     # 爬取历史记录: 分页请求最终响应 (覆盖挑战解决后的真实内容)
                     self._记录请求(current_url, response, 0)
@@ -5247,8 +5338,11 @@ class NovelSpider:
             with self._temp_sessions_lock:
                 self._temp_sessions.append(new_session)
         else:
-            # 同步主 Session 中途新获得的 cookie (合并式更新, 不清线程已有 cookie)
+            # 同步主 Session 中途新获得的 cookie 与代理策略 (合并式更新, 不清线程已有 cookie)
             new_session.cookies.update(main_session.cookies)
+            if not getattr(self, '_有显式代理', False) and new_session.proxies != main_session.proxies:
+                new_session.proxies.clear()
+                new_session.proxies.update(main_session.proxies)
         # 线程本地赋值, 其它线程不受影响 (P1-8)
         self.session = new_session
         try:

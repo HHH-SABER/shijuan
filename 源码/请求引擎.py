@@ -464,8 +464,9 @@ class 请求引擎管理器:
                 with self._会话缓存锁:          # 双检: 并发下同 host 只建一个会话
                     会话 = self._cloudscraper_sessions.get(host)
                     if 会话 is None:
-                        # create_scraper 自带 Cloudflare 质询求解能力
+                        # create_scraper 自带 Cloudflare 质询求解能力; 禁用隐式系统代理与 requests 保持一致
                         会话 = self._cloudscraper.create_scraper()
+                        会话.trust_env = False
                         self._cloudscraper_sessions[host] = 会话
             with self._cloudscraper_lock:
                 resp = 会话.get(url, headers=headers, timeout=timeout, cookies=cookies,
