@@ -186,5 +186,113 @@ class Test目录列表可疑判据(unittest.TestCase):
                          '两处目录解析分支都应调用 _目录列表可疑() (插件命中 + 通用解析)')
 
 
+class TestSPA折叠目录与Cookie注入(unittest.TestCase):
+    """通用 SPA 折叠目录检测/自动展开、Cookie 注入与登录墙止损的离线回归用例。"""
+
+    def test_目录折叠提示识别全N章与SPA元数据(self):
+        html_full = '<html><body><h2>章节目录 全 93 章</h2><a href="/read/1">第01章</a></body></html>'
+        提示 = C._目录折叠提示(_汤(html_full), 9)
+        self.assertIsNotNone(提示)
+        self.assertIn('84', 提示)
+
+        html_rsc = (
+            '<html><body><script>self.__next_f.push([1,"{\\"initialChapterTotal\\":93}"])'
+            '</script><a href="/read/1">第01章</a></body></html>'
+        )
+        提示2 = C._目录折叠提示(_汤(html_rsc), 9)
+        self.assertIsNotNone(提示2)
+        self.assertIn('84', 提示2)
+
+        # 已完整解析时不误报
+        self.assertIsNone(C._目录折叠提示(_汤(html_full), 93))
+        # 普通句子里的 "安全50章" 不误触发 "全N章"
+        self.assertIsNone(C._目录折叠提示(_汤('<html><body>安全50章</body></html>'), 5))
+
+    def test_疑似SPA折叠目录识别与人机校验护栏(self):
+        spa_html = (
+            '<html><body><div id="__next"><button aria-expanded="true">第一卷 9 章</button>'
+            '<button aria-expanded="false">第二卷 9 章</button>'
+            '<button aria-expanded="false">第三卷 75 章</button></div>'
+            '<script>self.__next_f.push([1,"initialVolumes"])</script></body></html>'
+        )
+        self.assertTrue(C._疑似SPA折叠目录(_汤(spa_html)))
+
+        # 普通静态 Bootstrap 导航栏折叠按钮不得误判为 SPA 目录
+        nav_html = (
+            '<html><body><nav><button class="navbar-toggler" aria-expanded="false">Menu</button></nav>'
+            '<div class="list">' + '<a href="/c/1.html">第1章</a>' * 5 + '</div></body></html>'
+        )
+        self.assertFalse(C._疑似SPA折叠目录(_汤(nav_html)))
+
+        # 命中人机验证/Turnstile 页必须拦截返回 False
+        cf_html = (
+            '<html><body><div id="__next" class="cf-turnstile">Verify you are human</div>'
+            '<button aria-expanded="false">第二卷 9 章</button></body></html>'
+        )
+        self.assertFalse(C._疑似SPA折叠目录(_汤(cf_html)))
+
+    def test_折叠自救无静态入口时回退SPA自动展开(self):
+        class _SPA假蜘蛛:
+            def __init__(self, expanded):
+                self.expanded = expanded
+                self.spa_calls = []
+
+            def _驱动展开折叠目录(self, url, sort_chapters=False):
+                self.spa_calls.append((url, sort_chapters))
+                return self.expanded
+
+        spa_soup = _汤(
+            '<html><body><div id="__next"><button aria-expanded="false">第二卷 9 章</button>'
+            '<script>self.__next_f.push([1,"initialChapterTotal:93"])</script></div></body></html>'
+        )
+        原 = [{'title': f'第{i}章', 'url': f'https://www.example.com/read/{i}'} for i in range(1, 10)]
+        全 = [{'title': f'第{i}章', 'url': f'https://www.example.com/read/{i}'} for i in range(1, 94)]
+        蛛 = _SPA假蜘蛛(全)
+        出 = C.NovelSpider._折叠自救(蛛, spa_soup, 'https://www.example.com/books/100', 原, False)
+        self.assertEqual(len(出), 93)
+        self.assertEqual(蛛.spa_calls, [('https://www.example.com/books/100', False)])
+
+    def test_收集域浏览器Cookies与驱动注入幂等(self):
+        from requests.cookies import RequestsCookieJar
+        jar = RequestsCookieJar()
+        jar.set('waf_tok', 'v1', domain='www.example.com')
+        jar.set('session_id', 'old', domain='.example.com')
+        jar.set('other_site', 'ignore', domain='unrelated.test')
+
+        cookies = C._收集域浏览器Cookies(
+            jar, 'session_id=user_logged_in; auth=abc123', 'https://www.example.com/books/100'
+        )
+        by_name = {c['name']: c for c in cookies}
+        self.assertNotIn('other_site', by_name)
+        self.assertEqual(by_name['waf_tok']['value'], 'v1')
+        self.assertEqual(by_name['session_id']['value'], 'user_logged_in')
+        self.assertEqual(by_name['auth']['url'], 'https://www.example.com/')
+
+        class _假驱动:
+            def __init__(self):
+                self.added = []
+
+            def add_cookies(self, items):
+                self.added.append(items)
+
+        class _假蛛:
+            def __init__(self):
+                self.session = type('_S', (), {'cookies': jar})()
+
+        drv = _假驱动()
+        from unittest import mock
+        with mock.patch('请求引擎.注入COOKIE', return_value={'Cookie': 'auth=abc123'}):
+            n1 = C.NovelSpider._注入Cookie到驱动(_假蛛(), drv, 'https://www.example.com/read/1')
+            n2 = C.NovelSpider._注入Cookie到驱动(_假蛛(), drv, 'https://www.example.com/read/2')
+        self.assertEqual(n1, 3)
+        self.assertEqual(n2, 3)
+        self.assertEqual(len(drv.added), 1, '同域同签名 Cookie 复用驱动时不应重复注入')
+
+    def test_SPA登录墙判定(self):
+        self.assertTrue(C._疑似SPA登录墙('登录后继续阅读 · 本作品前 30 章可免登录阅读'))
+        self.assertTrue(C._疑似SPA登录墙('Please Sign In to Continue Reading this chapter'))
+        self.assertFalse(C._疑似SPA登录墙('导航栏：首页 书架 登录 注册 正文第一段开始了……'))
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

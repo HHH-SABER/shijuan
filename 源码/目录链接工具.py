@@ -473,14 +473,24 @@ def _目录折叠提示(soup, 解析章数):
             隐藏 = int(m.group(1))
             宣称 = 解析章数 + 隐藏
         else:
-            m2 = re.search(r'共\s*(\d+)\s*章', text)
+            m2 = re.search(r'(?:共|(?:^|[\s(（\[【·:：/|])全)\s*(\d+)\s*章', text)
             if m2:
                 宣称 = int(m2.group(1))
                 隐藏 = max(0, 宣称 - 解析章数)
-        if 隐藏 >= max(50, 解析章数 * 2) and (
-                宣称 >= 300 or 隐藏 >= 解析章数 * 3):
+            else:
+                raw_html = str(soup)[:400000]
+                m3 = re.search(
+                    r'\\?"(?:initialChapterTotal|totalChapters|chapterCount|chapterTotal)\\?"\s*:\s*(\d+)',
+                    raw_html,
+                )
+                if m3:
+                    宣称 = int(m3.group(1))
+                    隐藏 = max(0, 宣称 - 解析章数)
+        if (隐藏 >= max(50, 解析章数 * 2) and (
+                宣称 >= 300 or 隐藏 >= 解析章数 * 3)) or (
+                隐藏 >= 20 and 宣称 >= 30 and 解析章数 <= 20 and 隐藏 >= 解析章数 * 3):
             return (f'⚠️ 该目录页疑似折叠: 实际解析 {解析章数} 章, 页面提示另有'
-                    f'约 {隐藏} 章未展示 (中间章节被站点隐藏或收进分页目录)。'
+                    f'约 {隐藏} 章未展示 (中间章节被站点隐藏或收进分页/折叠目录)。'
                     f'建议确认完整目录入口 (如"全部章节目录"链接) 后重试, '
                     f'否则将大量漏抓。')
     except Exception as e:

@@ -46,6 +46,16 @@ class Test章标题清洗(unittest.TestCase):
     def test_字数与剧情标注(self):
         self.assertEqual(self.清('## 88长夜漫漫（3000字大肥章）'), '长夜漫漫')
         self.assertEqual(self.清('## 103坦白（3200字，剧情）'), '坦白')
+        self.assertEqual(self.清('第08章 测试（3,200字）'), '第08章 测试')
+
+    def test_千分位字数与日期时间尾噪(self):
+        self.assertEqual(self.清('第01章7,910 字 · 2024.03.02 13:11'), '第01章')
+        self.assertEqual(self.清('第12章 风起云涌 12,345 字 · 2024-03-02 13:11'), '第12章 风起云涌')
+        self.assertEqual(self.清('第03章 月下 · 2024/03/02'), '第03章 月下')
+        self.assertEqual(self.清('第02章 简短 85 字 · 2024.03.02 09:05'), '第02章 简短')
+        self.assertEqual(self.清('第05章 2024年夏天'), '第05章 2024年夏天')
+        self.assertEqual(self.清('第81章登录后阅读'), '第81章')
+        self.assertEqual(self.清('番外：尾声 需登录阅读'), '番外：尾声')
 
     def test_正常标题不动(self):
         for t in ('## 3旧日往事', '## 41雨夜送药', '## 107正文完结'):

@@ -248,6 +248,101 @@ _SPA_客户端渲染壳特征 = (
     '正在加载章节', '无法运行脚本', '启用 javascript', '启用javascript',
     'enable javascript', 'javascript is required',
 )
+_SPA_登录墙特征词 = (
+    '登录后继续阅读', '请登录后阅读', '登录后查看完整', '登录后阅读全文',
+    '可免登录阅读', '会员登录后阅读', '请先登录后阅读', '请先登录再阅读',
+    'sign in to continue reading', 'log in to continue reading',
+    'login required to read',
+)
+
+
+def _疑似SPA登录墙(html_or_text: str) -> bool:
+    """判断渲染后的 SPA 页面是否命中站点访客登录阅读墙（仅识别与止损，绝不绕过）。"""
+    if not html_or_text:
+        return False
+    low = str(html_or_text).lower()
+    return any(m in low for m in _SPA_登录墙特征词)
+
+
+def _疑似SPA折叠目录(soup) -> bool:
+    """判断目录页是否为需 JS 展开分卷/加载更多按钮的 SPA 折叠目录。
+
+    合规护栏: 命中人机校验/Turnstile 页一律返回 False。
+    """
+    if soup is None:
+        return False
+    try:
+        raw = str(soup)[:400000]
+    except Exception:
+        return False
+    if not raw or len(raw) < 120:
+        return False
+    low = raw.lower()
+    if any(m in low for m in _SPA_人机校验排除词):
+        return False
+    has_spa = any(m in low for m in (
+        '__next_f', '__next_data__', '__nuxt__', 'id="__next"', 'data-reactroot',
+    ))
+    has_fold_btn = False
+    try:
+        for btn in soup.find_all(['button', 'a', 'div', 'summary']):
+            if str(btn.get('aria-expanded', '')).lower() == 'false':
+                bt = btn.get_text(' ', strip=True)
+                if bt and len(bt) <= 60 and re.search(
+                    r'第.{1,10}[卷部篇辑季册]|卷[一二三四五六七八九十百千\d]+|\d+\s*章|volume|book|part|chapter',
+                    bt, re.I,
+                ):
+                    has_fold_btn = True
+                    break
+    except Exception as e:
+        _log.debug(f'裸 except 吞异常: {type(e).__name__} (检查SPA折叠控件)')
+    has_expand_text = bool(re.search(r'展开剩余|展开全部|加载更多|更多章节|显示全部章节', raw))
+    has_fold_cue = (
+        has_fold_btn
+        or has_expand_text
+        or 'initialvolumes' in low
+        or 'initialchaptertotal' in low
+    )
+    return bool(has_fold_cue and (has_spa or has_fold_btn or has_expand_text))
+
+
+def _收集域浏览器Cookies(session_cookies, cookie_header: str, url: str) -> list:
+    """汇总当前会话与本地按域登录配置(域名cookies.json)中的 Cookie，转为 Playwright add_cookies 格式。"""
+    from urllib.parse import urlsplit
+    try:
+        sp = urlsplit(str(url or ''))
+        scheme = sp.scheme or 'https'
+        host = (sp.hostname or '').lower()
+        netloc = sp.netloc or host
+    except Exception:
+        return []
+    if not host or not netloc:
+        return []
+    origin_url = f'{scheme}://{netloc}/'
+    merged = {}
+    if session_cookies is not None:
+        try:
+            for c in session_cookies:
+                cname = str(getattr(c, 'name', '') or '').strip()
+                cval = getattr(c, 'value', None)
+                if not cname or cval is None:
+                    continue
+                cdom = str(getattr(c, 'domain', '') or '').lstrip('.').lower()
+                if cdom and not (host == cdom or host.endswith('.' + cdom)):
+                    continue
+                merged[cname] = {'name': cname, 'value': str(cval), 'url': origin_url}
+        except Exception as e:
+            _log.debug(f'裸 except 吞异常: {type(e).__name__} (收集会话Cookie)')
+    if cookie_header:
+        for part in str(cookie_header).split(';'):
+            if '=' not in part:
+                continue
+            k, v = part.split('=', 1)
+            k = k.strip()
+            v = v.strip()
+            if k:
+                merged[k] = {'name': k, 'value': v, 'url': origin_url}
+    return list(merged.values())
 
 
 def _疑似SPA缺JS壳(html: str, extracted: str = '') -> bool:
@@ -1872,10 +1967,52 @@ class NovelSpider:
         except Exception as qe:
             _log.debug(f'裸 except 吞异常: {type(qe).__name__}')
 
+    def _注入Cookie到驱动(self, driver, url: str) -> int:
+        """将已同步的用户登录 Cookie（域名cookies.json）与当前会话 Cookie 注入 Playwright 驱动。"""
+        if driver is None or not hasattr(driver, 'add_cookies'):
+            return 0
+        from urllib.parse import urlsplit
+        host = (urlsplit(str(url or '')).hostname or '').lower()
+        cookie_header = ''
+        try:
+            from 请求引擎 import 注入COOKIE as _取域Cookie头
+            _hdrs = _取域Cookie头({}, url)
+            if isinstance(_hdrs, dict):
+                cookie_header = str(_hdrs.get('Cookie') or '')
+        except Exception as e:
+            _log.debug(f'裸 except 吞异常: {type(e).__name__} (读取域名cookies.json)')
+        sess_cookies = getattr(getattr(self, 'session', None), 'cookies', None)
+        cookies = _收集域浏览器Cookies(sess_cookies, cookie_header, url)
+        if not cookies:
+            return 0
+        sig = (host, tuple(sorted((c['name'], c['value']) for c in cookies)))
+        if getattr(driver, '_已注入Cookie签名', None) == sig:
+            return len(cookies)
+        try:
+            driver.add_cookies(cookies)
+            try:
+                driver._已注入Cookie签名 = sig
+            except Exception as se:
+                _log.debug(f'裸 except 吞异常: {type(se).__name__}')
+            _log.info(f"[SPA兜底] 已向无头浏览器注入 {len(cookies)} 个同域 Cookie ({host})")
+            return len(cookies)
+        except Exception as e:
+            _log.debug(f'[SPA兜底] 注入 Cookie 异常: {type(e).__name__}: {e}')
+            return 0
+
+    def _记录登录墙章节(self, chapter_url: str):
+        """登记命中登录阅读限制的章节 URL，供上层质检重试循环止损。"""
+        s = getattr(self, '_登录墙URL集合', None)
+        if s is None:
+            s = set()
+            self._登录墙URL集合 = s
+        s.add(chapter_url)
+
     def _playwright_render_chapter_content(self, chapter_url: str, max_wait: int = 8) -> str:
         """用无头 Playwright 渲染客户端 SPA (Next.js 等) 章节页并提取清洗正文。
 
-        合规护栏: 若渲染后命中人机校验/Turnstile 页面则立即中止并返回空串。
+        合规护栏: 若渲染后命中人机校验/Turnstile 或站点访客登录阅读墙则立即中止并返回空串，
+        绝不绕过鉴权或人机验证。
         """
         from urllib.parse import urlsplit
         host = (urlsplit(chapter_url).netloc or '').lower()
@@ -1891,11 +2028,27 @@ class NovelSpider:
         else:
             attempts = [False, True]
 
+        dismiss_js = """() => {
+            const allow = new Set(['进入', '继续访问', '我知道了', '同意并继续', '仅必要', '接受', 'Enter', 'Accept', 'I Agree']);
+            let clicked = 0;
+            for (const b of document.querySelectorAll('button, [role="button"]')) {
+                const rect = b.getBoundingClientRect();
+                if (!rect || rect.width <= 0 || rect.height <= 0) continue;
+                const t = (b.innerText || '').replace(/\\s+/g, ' ').trim();
+                if (t && t.length <= 10 && allow.has(t) && !b.closest('form')) {
+                    b.click();
+                    clicked++;
+                }
+            }
+            return clicked;
+        }"""
+
         for idx, bypass in enumerate(attempts):
             try:
                 if idx > 0:
                     _log.info("[SPA兜底] 默认代理加载失败，切换直连模式重试渲染正文...")
                 drv = self._get_spa_driver(bypass_proxy=bypass)
+                self._注入Cookie到驱动(drv, chapter_url)
                 drv.get(chapter_url)
                 nav_err = str(getattr(drv, 'last_nav_error', '') or '')
                 if nav_err:
@@ -1903,6 +2056,8 @@ class NovelSpider:
                     continue
                 deadline = time.time() + max_wait
                 rendered_html = ''
+                visible_head = ''
+                dismissed = False
                 while time.time() < deadline:
                     time.sleep(0.7)
                     try:
@@ -1914,13 +2069,29 @@ class NovelSpider:
                     if any(m in low for m in _SPA_人机校验排除词):
                         _log.info("[SPA兜底] 检测到人机验证页，按合规边界停止自动渲染")
                         return ''
+                    if not dismissed:
+                        dismissed = True
+                        try:
+                            if int(drv.execute_script(dismiss_js) or 0) > 0:
+                                time.sleep(0.5)
+                                rendered_html = drv.page_source or rendered_html
+                        except Exception as e:
+                            _log.debug(f'[SPA兜底] 关闭提示浮层异常: {type(e).__name__}')
                     try:
-                        visible_len = int(drv.execute_script(
-                            'return (document.body && document.body.innerText ? document.body.innerText.trim().length : 0);'
-                        ) or 0)
+                        probe = drv.execute_script(
+                            '() => { const t = (document.body && document.body.innerText) ? document.body.innerText.trim() : ""; '
+                            'return {len: t.length, head: t.slice(0, 1200)}; }'
+                        ) or {}
+                        visible_len = int(probe.get('len') or 0)
+                        visible_head = str(probe.get('head') or '')
                     except Exception as e:
                         _log.debug(f'[SPA兜底] 检测正文长度异常: {type(e).__name__}')
                         visible_len = 0
+                        visible_head = ''
+                    if visible_head and _疑似SPA登录墙(visible_head) and visible_len < 1200 and '正在加载章节' not in visible_head:
+                        self._记录登录墙章节(chapter_url)
+                        _log.warn("[SPA兜底] 🔒 该章节命中站点登录阅读限制（需登录账号阅读），已停止重试；如您拥有该站账号，可通过浏览器扩展同步本人登录 Cookie 后重试")
+                        return ''
                     if visible_len >= 260 and '正在加载章节' not in rendered_html:
                         break
                 if not rendered_html:
@@ -1938,6 +2109,10 @@ class NovelSpider:
                     except Exception as e:
                         _log.debug(f'[SPA兜底] 智能抽取正文异常: {type(e).__name__}')
                 cleaned = self.clean_content(extracted or '', site_url=chapter_url) if extracted else ''
+                if len(cleaned.strip()) < 150 and _疑似SPA登录墙(visible_head or rendered_html):
+                    self._记录登录墙章节(chapter_url)
+                    _log.warn("[SPA兜底] 🔒 该章节命中站点登录阅读限制（需登录账号阅读），已停止重试；如您拥有该站账号，可通过浏览器扩展同步本人登录 Cookie 后重试")
+                    return ''
                 if len(cleaned.strip()) >= 100:
                     if bypass and host:
                         direct_hosts.add(host)
@@ -2053,32 +2228,216 @@ class NovelSpider:
         """
         return _绝对化链接实现(self, href)
 
-    def _折叠自救(self, soup, catalog_url, 已有章节, sort_chapters):
-        """折叠目录自救 (2026-10-12): 找到"全部章节"入口就跳过去重新解析。
+    def _驱动展开折叠目录(self, catalog_url: str, sort_chapters: bool = False):
+        """用无头 Playwright 渲染并自动展开 SPA 折叠目录（分卷手风琴 + 展开剩余/加载更多按钮）。
 
-        **为什么要它**: 折叠站把中间章节藏进"全部目录"子页, 目录页只给头尾若干章
-        (真实测: 页面自述另有约 126 章未展示)。此前只 `_log.warn` 告警, 用户得自己
-        去找入口并重跑; 现在**自动尝试跳过去**, 拿到更全的列表就直接用它。
+        合规护栏: 仅点击非鉴权提示确认按钮与目录展开按钮；命中人机验证/Turnstile 立即中止。
+        """
+        from browser_driver import create_driver
+        from urllib.parse import urlsplit
+        host = (urlsplit(catalog_url).netloc or '').lower()
+        direct_hosts = getattr(self, '_js_shield_direct_hosts', None)
+        if direct_hosts is None:
+            direct_hosts = set()
+            self._js_shield_direct_hosts = direct_hosts
+        has_explicit_proxy = bool(getattr(self, '_当前代理', ''))
+        if host and host in direct_hosts:
+            attempts = [True]
+        elif has_explicit_proxy:
+            attempts = [False]
+        else:
+            attempts = [False, True]
+
+        dismiss_js = """() => {
+            const allow = new Set(['进入', '继续访问', '我知道了', '同意并继续', '仅必要', '接受', 'Enter', 'Accept', 'I Agree']);
+            let clicked = 0;
+            for (const b of document.querySelectorAll('button, [role="button"]')) {
+                const rect = b.getBoundingClientRect();
+                if (!rect || rect.width <= 0 || rect.height <= 0) continue;
+                const t = (b.innerText || '').replace(/\\s+/g, ' ').trim();
+                if (t && t.length <= 10 && allow.has(t) && !b.closest('form')) {
+                    b.click();
+                    clicked++;
+                }
+            }
+            return clicked;
+        }"""
+
+        expand_vols_js = """async () => {
+            const pat = /第.{1,10}[卷部篇辑季册]|卷[一二三四五六七八九十百千\\d]+|\\d+\\s*章|volume\\s*\\d+|book\\s*\\d+|part\\s*\\d+|season\\s*\\d+/i;
+            let clicked = 0;
+            const btns = Array.from(document.querySelectorAll('button[aria-expanded="false"], [role="button"][aria-expanded="false"]'));
+            for (const b of btns) {
+                if (clicked >= 40) break;
+                if (b.getAttribute('aria-expanded') !== 'false') continue;
+                const rect = b.getBoundingClientRect();
+                if (!rect || rect.width <= 0 || rect.height <= 0) continue;
+                const t = (b.innerText || '').replace(/\\s+/g, ' ').trim();
+                if (t && t.length <= 60 && pat.test(t)) {
+                    b.click();
+                    clicked++;
+                    await new Promise(r => setTimeout(r, 350));
+                }
+            }
+            return clicked;
+        }"""
+
+        expand_more_js = """async () => {
+            const pat = /展开剩余|展开全部|展开更多|加载更多|显示全部|显示更多|查看全部章节|全部章节|查看更多章节|show\\s*(?:all|more)|load\\s*more|expand\\s*all/i;
+            let clicked = 0;
+            const els = Array.from(document.querySelectorAll('button, [role="button"], a[href="#"], a[href^="javascript"]'));
+            for (const el of els) {
+                if (clicked >= 12) break;
+                const rect = el.getBoundingClientRect();
+                if (!rect || rect.width <= 0 || rect.height <= 0) continue;
+                const t = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                if (t && t.length <= 40 && pat.test(t)) {
+                    el.click();
+                    clicked++;
+                    await new Promise(r => setTimeout(r, 300));
+                }
+            }
+            return clicked;
+        }"""
+
+        count_links_js = """() => document.querySelectorAll('a[href]').length"""
+
+        for idx, bypass in enumerate(attempts):
+            drv = None
+            try:
+                if idx > 0:
+                    _log.info("[折叠自救] 默认代理展开 SPA 目录失败，切换直连模式重试...")
+                try:
+                    drv = create_driver(engine='playwright', visible=False, timeout=25000, bypass_proxy=bypass)
+                except TypeError:
+                    drv = create_driver(engine='playwright', visible=False)
+                self._注入Cookie到驱动(drv, catalog_url)
+                drv.get(catalog_url)
+                nav_err = str(getattr(drv, 'last_nav_error', '') or '')
+                if nav_err:
+                    _log.info(f"[折叠自救] SPA 目录导航失败 (直连={bypass}): {nav_err[:120]}")
+                    continue
+                time.sleep(2.2)
+                init_html = drv.page_source or ''
+                if any(m in init_html.lower() for m in _SPA_人机校验排除词):
+                    _log.info("[折叠自救] 检测到人机验证页，按合规边界停止自动展开")
+                    return []
+
+                # 1. 关闭非鉴权提示浮层（如访客确认/Cookie 提示）
+                try:
+                    if int(drv.execute_script(dismiss_js) or 0) > 0:
+                        time.sleep(1.0)
+                except Exception as e:
+                    _log.debug(f'[折叠自救] 关闭提示浮层异常: {type(e).__name__}')
+
+                # 2. 仅展开处于折叠态 (aria-expanded="false") 的分卷/目录分组（不触碰已展开的分卷）
+                total_vols = 0
+                for _vp in range(2):
+                    try:
+                        vc = int(drv.execute_script(expand_vols_js) or 0)
+                    except Exception as e:
+                        _log.debug(f'[折叠自救] 展开分卷异常: {type(e).__name__}')
+                        break
+                    if vc <= 0:
+                        break
+                    total_vols += vc
+                    time.sleep(1.0)
+
+                # 3. 循环点击分卷内"展开剩余 / 加载更多 / 展开全部"按钮直到链接数收敛
+                total_more = 0
+                stagnant = 0
+                prev_links = 0
+                try:
+                    prev_links = int(drv.execute_script(count_links_js) or 0)
+                except Exception as e:
+                    _log.debug(f'[折叠自救] 统计链接数异常: {type(e).__name__}')
+                deadline = time.time() + 18.0
+                for _rd in range(12):
+                    if time.time() >= deadline:
+                        break
+                    try:
+                        mc = int(drv.execute_script(expand_more_js) or 0)
+                    except Exception as e:
+                        _log.debug(f'[折叠自救] 点击展开更多异常: {type(e).__name__}')
+                        break
+                    if mc <= 0:
+                        break
+                    total_more += mc
+                    time.sleep(1.0)
+                    try:
+                        cur_links = int(drv.execute_script(count_links_js) or 0)
+                    except Exception as e:
+                        _log.debug(f'[折叠自救] 统计链接数异常: {type(e).__name__}')
+                        cur_links = prev_links
+                    if cur_links <= prev_links:
+                        stagnant += 1
+                        if stagnant >= 2:
+                            break
+                    else:
+                        stagnant = 0
+                        prev_links = cur_links
+
+                expanded_html = drv.page_source or ''
+                if not expanded_html.strip():
+                    continue
+                if any(m in expanded_html.lower() for m in _SPA_人机校验排除词):
+                    _log.info("[折叠自救] 展开后出现人机验证页，按合规边界中止")
+                    return []
+                _log.info(f"[折叠自救] SPA 目录展开完成: 展开分卷 {total_vols} 个, 展开更多 {total_more} 次 → 交由目录链路解析")
+                if bypass and host:
+                    direct_hosts.add(host)
+                return self.get_chapter_list(
+                    catalog_url, sort_chapters, _折叠自救层=1, _预渲染HTML=expanded_html
+                )
+            except Exception as e:
+                _log.info(f"[折叠自救] SPA 目录展开异常 (直连={bypass}): {type(e).__name__}: {e}")
+            finally:
+                if drv is not None:
+                    try:
+                        drv.quit()
+                    except Exception as qe:
+                        _log.debug(f'裸 except 吞异常: {type(qe).__name__} (关闭目录展开驱动)')
+        return []
+
+    def _折叠自救(self, soup, catalog_url, 已有章节, sort_chapters):
+        """折叠目录自救 (2026-10-12; 2026-12-28 增强 SPA 折叠目录自动展开):
+        优先跳转静态"全部章节"入口重新解析；若无静态入口且页面为 SPA 折叠目录，
+        则通过无头浏览器展开折叠分卷与"展开剩余/加载更多"按钮后重新解析。
 
         返回: 更完整的章节列表; 没找到入口 / 抓取失败 / 没变多 → 原样返回。
         防重入: 递归调用带 `_折叠自救层=1`, 那一层不再自救 (防两页互指成死循环)。
         """
-        候选 = _找完整目录链接(soup, catalog_url)
-        if not 候选:
-            _log.info("[折叠自救] 未找到'全部目录'入口, 保持原结果")
-            return 已有章节
-        _log.info(f"[折叠自救] 发现完整目录入口: {候选} → 重新解析")
-        新 = None
-        try:
-            新 = self.get_chapter_list(候选, sort_chapters, _折叠自救层=1)
-        except Exception as e:  # noqa: BLE001 — 必须留痕
-            _log.info(f"[折叠自救] 该入口解析失败: {type(e).__name__}: {e}")
         原数 = len(已有章节 or [])
-        if 新 and len(新) > 原数:
-            _log.info(f"[折叠自救] ✅ 生效: {原数} 章 → {len(新)} 章")
-            return 新
-        _log.info(f"[折叠自救] 未变多 (原 {原数} 章"
-                  f"{f', 新 {len(新)} 章' if 新 else ''}), 保持原结果")
+        候选 = _找完整目录链接(soup, catalog_url)
+        if 候选:
+            _log.info(f"[折叠自救] 发现完整目录入口: {候选} → 重新解析")
+            新 = None
+            try:
+                新 = self.get_chapter_list(候选, sort_chapters, _折叠自救层=1)
+            except Exception as e:  # noqa: BLE001 — 必须留痕
+                _log.info(f"[折叠自救] 该入口解析失败: {type(e).__name__}: {e}")
+            if 新 and len(新) > 原数:
+                _log.info(f"[折叠自救] ✅ 生效: {原数} 章 → {len(新)} 章")
+                return 新
+            _log.info(f"[折叠自救] 未变多 (原 {原数} 章"
+                      f"{f', 新 {len(新)} 章' if 新 else ''}), 保持原结果")
+            return 已有章节
+
+        if _疑似SPA折叠目录(soup) and callable(getattr(self, '_驱动展开折叠目录', None)):
+            _log.info("[折叠自救] 未找到静态'全部目录'链接，检测到 SPA 折叠目录 → 尝试浏览器自动展开")
+            新 = None
+            try:
+                新 = self._驱动展开折叠目录(catalog_url, sort_chapters)
+            except Exception as e:  # noqa: BLE001 — 必须留痕
+                _log.info(f"[折叠自救] SPA 目录展开失败: {type(e).__name__}: {e}")
+            if 新 and len(新) > 原数:
+                _log.info(f"[折叠自救] ✅ SPA 折叠自救生效: {原数} 章 → {len(新)} 章")
+                return 新
+            _log.info(f"[折叠自救] SPA 展开后未变多 (原 {原数} 章"
+                      f"{f', 新 {len(新)} 章' if 新 else ''}), 保持原结果")
+            return 已有章节
+
+        _log.info("[折叠自救] 未找到'全部目录'入口, 保持原结果")
         return 已有章节
 
     def _驱动渲染目录页(self, catalog_url, sort_chapters=False):
@@ -2096,6 +2455,7 @@ class NovelSpider:
         """
         driver = self._create_waf_driver()
         try:
+            self._注入Cookie到驱动(driver, catalog_url)
             driver.get(catalog_url)
             import time as _t
             _t.sleep(2)                 # 给 JS 渲染留时间 (目录页无懒加载需求)
@@ -5367,6 +5727,9 @@ class NovelSpider:
             _任务事件.发布('质检', 得分=报告.得分, 通过=报告.有效,   # U19 结构化事件
                            LLM建议=getattr(报告, 'LLM建议', ''))
             if attempt < max_retries:
+                if chap['url'] in getattr(self, '_登录墙URL集合', ()):
+                    _log.info("[质检] 该章节命中站点登录阅读限制，不再重复重试")
+                    break
                 _log.info(f"[质检] 未通过, 清除模式缓存并轮换UA后重试 ({attempt+1}/{max_retries})...")
                 self._detected_pattern = None  # 强制下次重新检测内容模式
                 self._清请求缓存(chap['url'])   # 使旧 UA 的缓存响应失效 (H3)

@@ -269,12 +269,20 @@ class PlaywrightDriver:
             return []
 
     def add_cookies(self, cookies: list):
-        """向浏览器上下文写入 cookie (格式同 get_cookies 返回项)"""
+        """向浏览器上下文写入 cookie (格式同 get_cookies 返回项; 批量失败时逐条降级)"""
+        if not cookies:
+            return
         self._ensure_started()
         try:
             self._context.add_cookies(cookies)
         except Exception as _e:
-            _dbg("浏览器驱动", f'裸 except 吞异常: {type(_e).__name__}: {_e}')
+            _dbg("浏览器驱动", f'批量写入 Cookie 异常，回退逐条写入: {type(_e).__name__}: {_e}')
+            if len(cookies) > 1:
+                for _item in cookies:
+                    try:
+                        self._context.add_cookies([_item])
+                    except Exception as _ie:
+                        _dbg("浏览器驱动", f'单条 Cookie 写入失败 ({_item.get("name")}): {type(_ie).__name__}')
 
     # ---- 元素查找 (兼容 Selenium By) ----
     def find_element(self, by, value):
