@@ -129,7 +129,11 @@ def 系统总览(request: Request, k: Optional[str] = None,
     运行数 = sum(1 for t in 任务快照列表 if t['状态'] in ('running', 'pending'))
     完成数 = sum(1 for t in 任务快照列表 if t['状态'] == 'completed')
     失败数 = sum(1 for t in 任务快照列表 if t['状态'] in ('failed', 'error', 'interrupted', 'dead_pending'))
-    书籍数 = len(_扫结果目录()) + len(_扫漫画目录())
+    已隐藏 = 读已隐藏书目()
+    书籍数 = sum(
+        1 for it in (_扫结果目录() + _扫漫画目录())
+        if not (it.get('id') in 已隐藏 and int(it.get('修改时间') or 0) == int(已隐藏[it['id']]))
+    )
     偏好 = _取界面偏好全部()
 
     形态 = 'portable' if is_portable_mode() else ('frozen' if is_frozen() else 'source')
@@ -606,16 +610,24 @@ def 处置死书条目(body: dict, k: Optional[str] = None,
         from .服务 import _任务管理器
         mgr = _任务管理器()
         task_id = str(body.get('task_id', '') or '').strip()
+        delete_file = bool(body.get('delete_file', False))
         if not task_id and target_url:
             with mgr._lock:
                 for tid, t in mgr.tasks.items():
                     if t.url == target_url:
                         task_id = tid
                         break
-        详情 = _dead.删除书记录(target_url or hash_key, task_manager=mgr, 任务id=task_id)
+        详情 = _dead.删除书记录(
+            target_url or hash_key,
+            task_manager=mgr,
+            任务id=task_id,
+            delete_file=delete_file,
+        )
         if hash_key:
             _dead.设状态(hash_key, '已删除')
-        res = {'ok': True, '详情': 详情}
+        if delete_file:
+            _事件总线.发布('books_updated', {'action': 'deadbook_delete'})
+        res = {'ok': True, '删文件': delete_file, '详情': 详情}
     _事件总线.发布('deadbooks_updated', {'action': action})
     return res
 
@@ -757,40 +769,59 @@ def _书库分组路径() -> Path:
     return Path(get_state_root()) / '数据' / '书库分组.json'
 
 
-def 读全部书库分组() -> dict:
-    """读取书库自定义分组数据 ({分组列表: [...], 书籍分组: {book_id: group}})。"""
+def _读原始书库配置() -> dict:
     p = _书库分组路径()
-    default = {'分组列表': [], '书籍分组': {}}
     if not p.is_file():
-        return default
+        return {}
     try:
         raw = json.loads(p.read_text(encoding='utf-8'))
-        if not isinstance(raw, dict):
-            return default
-        groups = []
-        seen = set()
-        for g in (raw.get('分组列表') or []):
-            name = str(g or '').strip()
-            if name and name not in seen:
-                seen.add(name)
-                groups.append(name)
-        book_map = {}
-        for bid, g in (raw.get('书籍分组') or {}).items():
-            b = str(bid or '').strip()
-            gn = str(g or '').strip()
-            if b and gn:
-                book_map[b] = gn
-                if gn not in seen:
-                    seen.add(gn)
-                    groups.append(gn)
-        return {'分组列表': groups, '书籍分组': book_map}
+        return raw if isinstance(raw, dict) else {}
     except Exception as e:
         _log.debug(f'读取书库分组失败 ({p}): {type(e).__name__}: {e}')
-        return default
+        return {}
 
 
-def _写书库分组(data: dict) -> dict:
-    """原子落盘书库自定义分组配置 (tmp + os.replace + 跨进程写锁)。"""
+def 读已隐藏书目() -> dict:
+    """读取用户"仅从书库移除（保留本地文件）"的隐藏映射 ({book_id: mtime})。"""
+    raw = _读原始书库配置()
+    hidden = {}
+    for bid, mt in (raw.get('已隐藏') or {}).items():
+        b = str(bid or '').strip()
+        if not b:
+            continue
+        try:
+            hidden[b] = int(mt)
+        except (TypeError, ValueError):
+            hidden[b] = 0
+    return hidden
+
+
+def 读全部书库分组() -> dict:
+    """读取书库自定义分组数据 ({分组列表: [...], 书籍分组: {book_id: group}})。"""
+    raw = _读原始书库配置()
+    if not raw:
+        return {'分组列表': [], '书籍分组': {}}
+    groups = []
+    seen = set()
+    for g in (raw.get('分组列表') or []):
+        name = str(g or '').strip()
+        if name and name not in seen:
+            seen.add(name)
+            groups.append(name)
+    book_map = {}
+    for bid, g in (raw.get('书籍分组') or {}).items():
+        b = str(bid or '').strip()
+        gn = str(g or '').strip()
+        if b and gn:
+            book_map[b] = gn
+            if gn not in seen:
+                seen.add(gn)
+                groups.append(gn)
+    return {'分组列表': groups, '书籍分组': book_map}
+
+
+def _写书库分组(data: dict, 已隐藏: Optional[dict] = None) -> dict:
+    """原子落盘书库自定义分组配置 (tmp + os.replace + 跨进程写锁)，自动保留已隐藏书目表。"""
     groups = []
     seen = set()
     for g in (data.get('分组列表') or []):
@@ -804,11 +835,15 @@ def _写书库分组(data: dict) -> dict:
         gn = str(g or '').strip()
         if b and gn and gn in seen:
             book_map[b] = gn
+    hidden_map = dict(读已隐藏书目()) if 已隐藏 is None else dict(已隐藏)
     cleaned = {'分组列表': groups, '书籍分组': book_map}
+    to_save = dict(cleaned)
+    if hidden_map:
+        to_save['已隐藏'] = hidden_map
     p = _书库分组路径().resolve()
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(f'{p.name}.tmp.{os.getpid()}.{threading.get_ident()}')
-    payload = json.dumps(cleaned, ensure_ascii=False, indent=2) + '\n'
+    payload = json.dumps(to_save, ensure_ascii=False, indent=2) + '\n'
     try:
         from 文件锁 import 写锁
         with 写锁(str(p)):
@@ -818,6 +853,90 @@ def _写书库分组(data: dict) -> dict:
         tmp.write_text(payload, encoding='utf-8')
         os.replace(tmp, p)
     return cleaned
+
+
+@router.delete('/books/{book_id}')
+def 删除书库书籍(book_id: str, delete_file: bool = False,
+           k: Optional[str] = None,
+           authorization: Optional[str] = Header(default=None)):
+    """删除书库中的单本书（默认仅从书库/书架/分组移除、保留磁盘文件；delete_file=true 时移入系统回收站）。"""
+    _鉴权(k, authorization)
+    from .服务 import _扫结果目录, _扫漫画目录, _任务管理器, _额外扫描根目录, _章节缓存, _章节缓存锁
+    target = None
+    kind = '小说'
+    for item in _扫结果目录():
+        if item.get('id') == book_id:
+            target = item
+            kind = '小说'
+            break
+    if target is None:
+        for item in _扫漫画目录():
+            if item.get('id') == book_id:
+                target = item
+                kind = '漫画'
+                break
+    if target is None:
+        raise HTTPException(status_code=404, detail='书籍不存在')
+
+    target_path = os.path.abspath(str(target.get('路径') or ''))
+    if delete_file and target_path:
+        mgr = _任务管理器()
+        norm_target = os.path.normcase(target_path)
+        with mgr._lock:
+            for t in mgr.tasks.values():
+                if t.status in ('running', 'pending') or (t.thread is not None and t.thread.is_alive()):
+                    out_fp = (t.output_file or '').strip()
+                    if out_fp and os.path.normcase(os.path.abspath(out_fp)) == norm_target:
+                        raise HTTPException(status_code=409, detail='该书正在抓取中，请先停止任务后再删除本地文件')
+
+    detail = {'已删除': [], '失败': [], '跳过': [], '总数': 0, '回收站': True}
+    if delete_file and target_path:
+        from 本地文件清理 import 清理本地产物
+        allowed_roots = _额外扫描根目录(get_default_output_dir())
+        detail = 清理本地产物(target_path, allowed_roots=allowed_roots, 品类=kind)
+        if detail.get('失败') and os.path.exists(target_path):
+            err = detail['失败'][0].get('错误', '未知错误')
+            raise HTTPException(status_code=500, detail=f'移入回收站失败: {err}')
+        with _章节缓存锁:
+            _章节缓存.pop(target_path, None)
+            for p in (detail.get('已删除') or []):
+                _章节缓存.pop(p, None)
+
+    # 同步清理书架记录与分组/隐藏状态
+    try:
+        import 书架 as _shelf
+        if target_path:
+            _shelf.按路径移除(target_path)
+        if target.get('目录URL'):
+            _shelf.移除(str(target['目录URL']), 品类=kind)
+    except Exception as e:
+        _log.debug(f'删除书库书籍时清理书架记录失败: {type(e).__name__}: {e}')
+
+    with _书库分组锁:
+        group_data = 读全部书库分组()
+        hidden_map = 读已隐藏书目()
+        group_data['书籍分组'].pop(book_id, None)
+        if delete_file:
+            hidden_map.pop(book_id, None)
+        else:
+            hidden_map[book_id] = int(target.get('修改时间') or 0)
+        _写书库分组(group_data, 已隐藏=hidden_map)
+
+    _事件总线.发布('books_updated', {
+        'action': 'delete',
+        'book_id': book_id,
+        'delete_file': bool(delete_file),
+    })
+    return {
+        'ok': True,
+        '删文件': bool(delete_file),
+        '已删文件数': int(detail.get('总数', 0)),
+        '已删文件': [os.path.basename(p) for p in (detail.get('已删除') or [])],
+        '删文件失败': [
+            {'文件名': f.get('文件名', ''), '错误': f.get('错误', '')}
+            for f in (detail.get('失败') or [])
+        ],
+    }
 
 
 @router.get('/library/groups')

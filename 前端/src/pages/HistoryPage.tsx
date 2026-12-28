@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { RefreshCw, Search, Skull, Clock } from 'lucide-react'
 import { apiFetch } from '../api'
-import { Modal } from '../components/Modal'
+import { DeleteConfirmModal } from '../components/DeleteConfirmModal'
 
 interface HistoryPageProps {
   t: any
@@ -15,6 +15,8 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({ t, notify }) => {
   const [deadbooks, setDeadbooks] = useState<any[]>([])
   const [loading, setLoading] = useState(true)
   const [pendingDelete, setPendingDelete] = useState<any | null>(null)
+  const [deleteLocalFile, setDeleteLocalFile] = useState(false)
+  const [deletingDead, setDeletingDead] = useState(false)
   const reqSeqRef = useRef(0)
 
   async function loadAll(search = q) {
@@ -52,21 +54,30 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({ t, notify }) => {
     return t.history.deadStatusPending
   }
 
-  async function handleDeadAction(d: any, action: 'ignore' | 'restore' | 'delete') {
+  async function handleDeadAction(d: any, action: 'ignore' | 'restore' | 'delete', deleteFile = false) {
+    if (action === 'delete') setDeletingDead(true)
     try {
+      const payload: Record<string, any> = { key: d.键 || '', url: d.网址 || '', action }
+      if (action === 'delete') payload.delete_file = Boolean(deleteFile)
       const res = await apiFetch('/api/v1/admin/deadbooks/action', {
         method: 'POST',
-        body: JSON.stringify({ key: d.键 || '', url: d.网址 || '', action }),
+        body: JSON.stringify(payload),
       })
       if (res && res.ok === false) {
         notify(res.error || 'Operation failed', 'err')
         return
       }
-      notify('OK', 'ok')
+      if (action === 'delete') {
+        notify(deleteFile ? t.history.deletedDeadWithFiles : t.history.deletedDeadOnly, 'ok')
+      } else {
+        notify('OK', 'ok')
+      }
       setPendingDelete(null)
       loadAll(q)
     } catch (err: any) {
       notify(err?.message || 'Error', 'err')
+    } finally {
+      if (action === 'delete') setDeletingDead(false)
     }
   }
 
@@ -208,7 +219,10 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({ t, notify }) => {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setPendingDelete(d)}
+                      onClick={() => {
+                        setDeleteLocalFile(false)
+                        setPendingDelete(d)
+                      }}
                       className="px-2.5 py-1.5 rounded-lg cursor-pointer"
                       style={{ background: 'var(--surface-2)', color: 'var(--danger)' }}
                     >
@@ -222,36 +236,23 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({ t, notify }) => {
         </div>
       )}
 
-      <Modal
+      <DeleteConfirmModal
         open={Boolean(pendingDelete)}
-        onClose={() => setPendingDelete(null)}
         title={t.history.confirmDeleteTitle}
         subtitle={pendingDelete?.书名 || pendingDelete?.网址 || ''}
+        description={t.history.confirmDeleteDesc}
+        deleteFileLabel={t.workbench.deleteFileOption}
+        deleteFileHint={t.history.deleteFileHint}
+        deleteFileChecked={deleteLocalFile}
+        onDeleteFileChange={setDeleteLocalFile}
+        confirmLabel={t.history.deleteRecord}
+        confirmDeleteFileLabel={t.workbench.deleteConfirmWithFile}
+        cancelLabel={t.common.cancel}
         closeLabel={t.common.close}
-      >
-        <p className="text-xs leading-relaxed" style={{ color: 'var(--muted)' }}>
-          {t.history.confirmDeleteDesc}
-        </p>
-        <div className="flex justify-end gap-2 pt-2">
-          <button
-            type="button"
-            autoFocus
-            onClick={() => setPendingDelete(null)}
-            className="px-4 py-2 rounded-xl text-xs cursor-pointer"
-            style={{ background: 'var(--surface-2)' }}
-          >
-            {t.common.cancel}
-          </button>
-          <button
-            type="button"
-            onClick={() => pendingDelete && handleDeadAction(pendingDelete, 'delete')}
-            className="px-4 py-2 rounded-xl text-xs font-medium cursor-pointer"
-            style={{ background: 'var(--danger)', color: '#ffffff' }}
-          >
-            {t.history.deleteRecord}
-          </button>
-        </div>
-      </Modal>
+        busy={deletingDead}
+        onCancel={() => !deletingDead && setPendingDelete(null)}
+        onConfirm={() => pendingDelete && handleDeadAction(pendingDelete, 'delete', deleteLocalFile)}
+      />
     </div>
   )
 }

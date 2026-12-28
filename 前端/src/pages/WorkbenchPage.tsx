@@ -22,6 +22,7 @@ import {
 } from 'lucide-react'
 import { apiFetch, buildAuthedUrl, openLocalFolder, pickLocalFolder, TaskSnapshot } from '../api'
 import { ActionMenuItem, FloatingContextMenu } from '../components/ActionMenu'
+import { DeleteConfirmModal } from '../components/DeleteConfirmModal'
 import { Modal } from '../components/Modal'
 
 interface WorkbenchPageProps {
@@ -98,6 +99,9 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
 
   // Task card right-click / action context menu state
   const [ctxMenu, setCtxMenu] = useState<{ task: TaskSnapshot; x: number; y: number } | null>(null)
+  const [pendingDeleteTask, setPendingDeleteTask] = useState<TaskSnapshot | null>(null)
+  const [deleteLocalFile, setDeleteLocalFile] = useState(false)
+  const [deletingTask, setDeletingTask] = useState(false)
 
   // Live logs drawer state
   const [logTask, setLogTask] = useState<TaskSnapshot | null>(null)
@@ -320,7 +324,7 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
           label: t.common.delete,
           icon: <Trash2 className="w-3.5 h-3.5" />,
           danger: true,
-          onSelect: () => handleDelete(task.id),
+          onSelect: () => openDeleteDialog(task),
         },
       )
     }
@@ -346,12 +350,35 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
     }
   }
 
-  async function handleDelete(id: string) {
+  function openDeleteDialog(task: TaskSnapshot) {
+    setDeleteLocalFile(false)
+    setPendingDeleteTask(task)
+  }
+
+  async function confirmDeleteTask() {
+    if (!pendingDeleteTask || deletingTask) return
+    setDeletingTask(true)
     try {
-      await apiFetch(`/api/v1/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      const res = await apiFetch(
+        `/api/v1/tasks/${encodeURIComponent(pendingDeleteTask.id)}?delete_file=${deleteLocalFile ? 'true' : 'false'}`,
+        { method: 'DELETE' },
+      )
+      setPendingDeleteTask(null)
+      if (deleteLocalFile) {
+        const n = Number(res?.已删文件数 ?? 0)
+        if (n > 0) {
+          notify(String(t.workbench.deletedTaskWithFiles || '').replace('{n}', String(n)), 'ok')
+        } else {
+          notify(t.workbench.deletedTaskNoFile, 'ok')
+        }
+      } else {
+        notify(t.workbench.deletedTaskOnly, 'ok')
+      }
       onRefresh()
     } catch (err: any) {
       notify(err?.message || 'Error', 'err')
+    } finally {
+      setDeletingTask(false)
     }
   }
 
@@ -778,10 +805,11 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleDelete(task.id)}
+                            onClick={() => openDeleteDialog(task)}
                             className="p-1.5 rounded-lg text-xs cursor-pointer"
                             style={{ background: 'var(--surface-2)', color: 'var(--muted)' }}
                             title={t.common.delete}
+                            aria-label={`${t.common.delete}: ${task.标题 || task.url}`}
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -896,6 +924,25 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
           <div ref={logEndRef} />
         </div>
       </Modal>
+
+      <DeleteConfirmModal
+        open={Boolean(pendingDeleteTask)}
+        title={t.workbench.deleteTaskTitle}
+        subtitle={pendingDeleteTask?.标题 || pendingDeleteTask?.url || ''}
+        description={t.workbench.deleteTaskDesc}
+        deleteFileLabel={t.workbench.deleteFileOption}
+        deleteFileHint={t.workbench.deleteFileHint}
+        deleteFileChecked={deleteLocalFile}
+        onDeleteFileChange={setDeleteLocalFile}
+        filePreview={pendingDeleteTask?.输出文件 || pendingDeleteTask?.输出目录 || ''}
+        confirmLabel={t.common.delete}
+        confirmDeleteFileLabel={t.workbench.deleteConfirmWithFile}
+        cancelLabel={t.common.cancel}
+        closeLabel={t.common.close}
+        busy={deletingTask}
+        onCancel={() => !deletingTask && setPendingDeleteTask(null)}
+        onConfirm={confirmDeleteTask}
+      />
     </div>
   )
 }

@@ -438,14 +438,27 @@ def 标记已恢复(网址: str) -> dict:
 
 
 def 删除书记录(网址: str, 任务id: str = '', 范围: tuple = 范围_默认,
-                task_manager=None) -> dict:
-    """统一删除编排: 任务记录 + 书架.json + 网站清单.txt。
+                task_manager=None, delete_file: bool = False) -> dict:
+    """统一删除编排: 任务记录 + 书架.json + 网站清单.txt (+ 可选将本地文件移入回收站)。
 
     返回 {项: (成功, 说明), ..., '全部成功': bool}。
     逐项独立 try, **不做回滚**: 任务行一旦从 tasks 摘除无法复原, 伪回滚比
     部分成功更危险 (用户看到"已删除"但数据半在)。部分成功由调用方如实呈现。
-    任务项恒传 delete_file=False → 已抓产物文件绝不会被删。
+    默认 delete_file=False → 绝不触碰任何本地产物文件; 仅显式 delete_file=True 时
+    将主文件与同源附属产物移入系统回收站。
     """
+    待删本地目标 = []
+    if delete_file:
+        try:
+            import 书架 as _shelf
+            for it in (_shelf.列出() or []):
+                if it.get('目录URL') == 网址 and (it.get('输出文件') or '').strip():
+                    待删本地目标.append((
+                        str(it.get('输出文件')).strip(),
+                        str(it.get('品类') or '小说'),
+                    ))
+        except Exception as e:
+            _log.debug(f'死书处理: 预查书架输出文件失败: {type(e).__name__}: {e}')
 
     def _删任务():
         if not 任务id:
@@ -457,7 +470,7 @@ def 删除书记录(网址: str, 任务id: str = '', 范围: tuple = 范围_默�
             # 无外部 manager 时只能放弃任务项 —— 诚实报失败, 不能伪成功:
             # 任务行删不掉却告诉用户"已删除", 用户去清单页找不到残留行。
             return False, '未提供任务管理器, 跳过任务行 (请在任务表内直接删除)'
-        return bool(mgr.delete_task(任务id, delete_file=False)), '' if mgr else ''
+        return bool(mgr.delete_task(任务id, delete_file=bool(delete_file))), '' if mgr else ''
 
     def _删书架():
         import 书架
@@ -477,5 +490,30 @@ def 删除书记录(网址: str, 任务id: str = '', 范围: tuple = 范围_默�
         except Exception as e:
             结果[项] = (False, f'{type(e).__name__}: {e}')
             _log.error(f'死书处理: 删除{项}失败 ({网址[:40]}): {type(e).__name__}: {e}')
+
+    if delete_file and 待删本地目标:
+        try:
+            from _path_utils import get_default_output_dir
+            from 本地文件清理 import 清理本地产物
+            roots = [get_default_output_dir()]
+            try:
+                from 远控.服务 import _额外扫描根目录
+                roots = _额外扫描根目录(get_default_output_dir())
+            except Exception as _re:
+                _log.debug(f'死书处理: 读取额外输出根目录回退默认目录: {type(_re).__name__}')
+            已删文件 = []
+            失败列表 = []
+            for fp, kind in 待删本地目标:
+                res = 清理本地产物(fp, allowed_roots=roots, 品类=kind)
+                已删文件.extend(res.get('已删除') or [])
+                失败列表.extend(res.get('失败') or [])
+            if 失败列表:
+                结果['本地文件'] = (False, f"部分文件移入回收站失败 ({len(失败列表)})")
+            else:
+                结果['本地文件'] = (True, f"已移入回收站 {len(已删文件)} 个文件" if 已删文件 else '本地无残留文件')
+        except Exception as e:
+            结果['本地文件'] = (False, f'{type(e).__name__}: {e}')
+            _log.error(f'死书处理: 清理本地文件失败 ({网址[:40]}): {type(e).__name__}: {e}')
+
     结果['全部成功'] = all(v[0] for k, v in 结果.items() if k != '全部成功')
     return 结果

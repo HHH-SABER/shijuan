@@ -26,6 +26,7 @@ import {
 } from 'lucide-react'
 import { apiFetch, BookItem, buildAuthedUrl, openLocalFolder } from '../api'
 import { ActionMenuItem, FloatingContextMenu } from '../components/ActionMenu'
+import { DeleteConfirmModal } from '../components/DeleteConfirmModal'
 import { Modal } from '../components/Modal'
 
 type SortKey = 'time_desc' | 'time_asc' | 'title_asc' | 'size_desc' | 'size_asc'
@@ -112,6 +113,9 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ t, overview, notify })
 
   // Book right-click / action menu
   const [ctxMenu, setCtxMenu] = useState<{ book: BookItem; x: number; y: number } | null>(null)
+  const [pendingDeleteBook, setPendingDeleteBook] = useState<BookItem | null>(null)
+  const [deleteLocalFile, setDeleteLocalFile] = useState(false)
+  const [deletingBook, setDeletingBook] = useState(false)
 
   // Manage Custom Groups modal
   const [manageOpen, setManageOpen] = useState(false)
@@ -384,6 +388,43 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ t, overview, notify })
     }
   }
 
+  useEffect(() => {
+    const onBooksUpdated = () => {
+      loadBooks()
+    }
+    window.addEventListener('shijuan:books-updated', onBooksUpdated)
+    return () => window.removeEventListener('shijuan:books-updated', onBooksUpdated)
+  }, [])
+
+  function openDeleteBookDialog(book: BookItem) {
+    setDeleteLocalFile(false)
+    setPendingDeleteBook(book)
+  }
+
+  async function confirmDeleteBook() {
+    if (!pendingDeleteBook || deletingBook) return
+    setDeletingBook(true)
+    try {
+      const target = pendingDeleteBook
+      const res = await apiFetch(
+        `/api/v1/admin/books/${encodeURIComponent(target.id)}?delete_file=${deleteLocalFile ? 'true' : 'false'}`,
+        { method: 'DELETE' },
+      )
+      setPendingDeleteBook(null)
+      setBooks((prev) => prev.filter((b) => b.id !== target.id))
+      if (deleteLocalFile) {
+        const n = Number(res?.已删文件数 ?? 0)
+        notify(String(t.library.deletedBookWithFiles || '').replace('{n}', String(n)), 'ok')
+      } else {
+        notify(t.library.deletedBookOnly, 'ok')
+      }
+    } catch (err: any) {
+      notify(err?.message || 'Delete failed', 'err')
+    } finally {
+      setDeletingBook(false)
+    }
+  }
+
   async function handleOpenBookFolder(book: BookItem) {
     try {
       await openLocalFolder({ bookId: book.id })
@@ -467,6 +508,14 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ t, overview, notify })
         },
       )
     }
+    items.push({
+      id: 'delete-book',
+      label: t.library.deleteBook,
+      icon: <Trash2 className="w-3.5 h-3.5" />,
+      danger: true,
+      dividerBefore: true,
+      onSelect: () => openDeleteBookDialog(book),
+    })
     return items
   }
 
@@ -733,6 +782,16 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ t, overview, notify })
                 {t.library.exportEpub}
               </a>
             )}
+            <button
+              type="button"
+              onClick={() => openDeleteBookDialog(book)}
+              className="p-1.5 rounded-lg inline-flex items-center cursor-pointer"
+              style={{ background: 'var(--surface)', color: 'var(--muted)' }}
+              title={t.library.deleteBook}
+              aria-label={`${t.library.deleteBook}: ${book.标题}`}
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
           </div>
         </div>
       </motion.div>
@@ -1449,6 +1508,25 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ t, overview, notify })
           </button>
         </div>
       </Modal>
+
+      <DeleteConfirmModal
+        open={Boolean(pendingDeleteBook)}
+        title={t.library.deleteBookTitle}
+        subtitle={pendingDeleteBook?.标题 || ''}
+        description={t.library.deleteBookDesc}
+        deleteFileLabel={t.workbench.deleteFileOption}
+        deleteFileHint={t.library.deleteBookFileHint}
+        deleteFileChecked={deleteLocalFile}
+        onDeleteFileChange={setDeleteLocalFile}
+        filePreview={pendingDeleteBook?.文件 || pendingDeleteBook?.目录名 || ''}
+        confirmLabel={t.library.deleteBook}
+        confirmDeleteFileLabel={t.workbench.deleteConfirmWithFile}
+        cancelLabel={t.common.cancel}
+        closeLabel={t.common.close}
+        busy={deletingBook}
+        onCancel={() => !deletingBook && setPendingDeleteBook(null)}
+        onConfirm={confirmDeleteBook}
+      />
     </div>
   )
 }

@@ -224,8 +224,18 @@ export const App: React.FC = () => {
         // ignore
       }
     }
+    const handleBooksUpdated = () => {
+      if (closed) return
+      window.dispatchEvent(new CustomEvent('shijuan:books-updated'))
+      apiFetch('/api/v1/admin/overview')
+        .then((ov) => {
+          if (!closed) setOverview(ov)
+        })
+        .catch(() => {})
+    }
     es.addEventListener('window_close_requested', handleCloseReq)
     es.addEventListener('settings_updated', handleSettingsUpdated)
+    es.addEventListener('books_updated', handleBooksUpdated)
     window.addEventListener('shijuan:close-requested', handleCloseReq)
     return () => {
       closed = true

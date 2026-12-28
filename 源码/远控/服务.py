@@ -975,12 +975,28 @@ def 重试任务(task_id: str, body: Optional[dict] = None,
 def 删除展示任务(task_id: str, delete_file: bool = False,
                 k: Optional[str] = None,
                 authorization: Optional[str] = Header(default=None)):
-    """移除任务展示项 (仅非运行态; 默认不删文件, 显式 delete_file=true 时联动删文件)"""
+    """移除任务展示项 (仅非运行态; 默认不删文件, 显式 delete_file=true 时将主文件与同源附属产物移入回收站)"""
     _要求鉴权(k, authorization)
-    if not _删除展示任务(task_id, delete_file=delete_file):
+    ok, detail = _删除展示任务详情(task_id, delete_file=delete_file)
+    if not ok:
         raise HTTPException(status_code=404, detail="任务不存在或仍在运行")
-    _事件总线.发布("task_deleted", {"task_id": task_id})
-    return {"ok": True}
+    deleted_paths = detail.get("已删除") or []
+    if delete_file and deleted_paths:
+        with _章节缓存锁:
+            for p in deleted_paths:
+                _章节缓存.pop(p, None)
+        _事件总线.发布("books_updated", {"action": "task_delete_file", "task_id": task_id})
+    _事件总线.发布("task_deleted", {"task_id": task_id, "delete_file": bool(delete_file)})
+    return {
+        "ok": True,
+        "删文件": bool(delete_file),
+        "已删文件数": int(detail.get("总数", 0)),
+        "已删文件": [os.path.basename(p) for p in deleted_paths],
+        "删文件失败": [
+            {"文件名": f.get("文件名", ""), "错误": f.get("错误", "")}
+            for f in (detail.get("失败") or [])
+        ],
+    }
 
 
 @app.get("/api/v1/tasks/{task_id}/logs")
@@ -1234,14 +1250,23 @@ def _恢复中断任务():
                 mgr.tasks[tid] = t
 
 
-def _删除展示任务(task_id: str, delete_file: bool = False) -> bool:
-    """移除任务展示项 (仅非运行态; 默认不动输出文件与检查点)"""
+def _删除展示任务详情(task_id: str, delete_file: bool = False) -> tuple:
+    """移除任务展示项并返回 (成功, 清理详情) (仅非运行态; 默认不动输出文件与检查点)"""
     mgr = _任务管理器()
     with mgr._lock:
         t = mgr.tasks.get(task_id)
         if t is None or t.status in ("running", "pending") or (t.thread is not None and t.thread.is_alive()):
-            return False
-    return mgr.delete_task(task_id, delete_file=bool(delete_file))
+            return False, {'已删除': [], '失败': [], '跳过': [], '总数': 0, '回收站': True}
+    if hasattr(mgr, 'delete_task_ex'):
+        return mgr.delete_task_ex(task_id, delete_file=bool(delete_file))
+    ok = mgr.delete_task(task_id, delete_file=bool(delete_file))
+    return bool(ok), {'已删除': [], '失败': [], '跳过': [], '总数': 0, '回收站': True}
+
+
+def _删除展示任务(task_id: str, delete_file: bool = False) -> bool:
+    """移除任务展示项 (仅非运行态; 默认不动输出文件与检查点)"""
+    ok, _ = _删除展示任务详情(task_id, delete_file=delete_file)
+    return bool(ok)
 
 
 # ---------------------------------------------------------------- 阅读
@@ -1392,12 +1417,16 @@ def 阅读页(book_id: str, k: Optional[str] = None,
 def 书架列表(k: Optional[str] = None, authorization: Optional[str] = Header(default=None)):
     _要求鉴权(k, authorization)
     from urllib.parse import urlsplit
-    from .管理路由 import 读全部书库分组
+    from .管理路由 import 读全部书库分组, 读已隐藏书目
     items = _扫结果目录()
     元信息 = _书架元信息映射()
     分组数据 = 读全部书库分组()
+    已隐藏 = 读已隐藏书目()
     书籍分组 = 分组数据.get("书籍分组") or {}
+    visible_items = []
     for it in items:
+        if it["id"] in 已隐藏 and int(it.get("修改时间") or 0) == int(已隐藏[it["id"]]):
+            continue
         abs_key = os.path.normcase(os.path.abspath(it["路径"]))
         meta = 元信息["按路径"].get(abs_key) or 元信息["按文件名"].get(it["文件"]) or {}
         if meta.get("标题"):
@@ -1407,8 +1436,11 @@ def 书架列表(k: Optional[str] = None, authorization: Optional[str] = Header(
         it["来源域"] = meta.get("来源域", "")
         it["分组"] = 书籍分组.get(it["id"], "")
         it.pop("路径", None)   # 不向客户端泄露服务器路径
+        visible_items.append(it)
     manga_items = _扫漫画目录()
     for m in manga_items:
+        if m["id"] in 已隐藏 and int(m.get("修改时间") or 0) == int(已隐藏[m["id"]]):
+            continue
         mp = Path(m["路径"])
         m["目录名"] = mp.parent.parent.name if mp.parent.name == "漫画" else mp.parent.name
         m_url = (m.get("目录URL") or "").strip()
@@ -1417,9 +1449,9 @@ def 书架列表(k: Optional[str] = None, authorization: Optional[str] = Header(
         m.pop("路径", None)
         m.pop("目录URL", None)
         m.pop("品类参数", None)
-        items.append(m)
-    items.sort(key=lambda x: x.get("修改时间", 0), reverse=True)
-    return {"书籍": items, "分组列表": 分组数据.get("分组列表") or []}
+        visible_items.append(m)
+    visible_items.sort(key=lambda x: x.get("修改时间", 0), reverse=True)
+    return {"书籍": visible_items, "分组列表": 分组数据.get("分组列表") or []}
 
 
 @app.get("/manga/{manga_id}")

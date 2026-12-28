@@ -1435,25 +1435,26 @@ class TaskManager:
             self._保存任务历史()   # stopped 终态即时落盘 (锁外)
         return 受理
 
-    def delete_task(self, task_id: str, delete_file: bool = False) -> bool:
-        """删除任务 (从任务列表移除)。
+    def delete_task_ex(self, task_id: str, delete_file: bool = False) -> tuple:
+        """删除任务并返回 (是否成功, 清理详情 dict)。
 
         Args:
             task_id: 任务 ID
-            delete_file: True 时同时删除该任务已下载的输出文件
+            delete_file: True 时将主文件及同源附属产物安全移入系统回收站，并同步清理书架记录
 
         Returns:
-            bool: 是否删除成功
+            tuple[bool, dict]: (ok, 清理详情)
         """
+        detail = {'已删除': [], '失败': [], '跳过': [], '总数': 0, '回收站': True}
         with self._lock:
             task = self.tasks.get(task_id)
             if not task:
-                return False
+                return False, detail
             # 文件仍被 worker 使用时，停止并拒绝立即删文件；下一次可安全重试。
             if delete_file and task.thread is not None and task.thread.is_alive():
                 task.stop_flag.set()
                 self._set_terminal(task, "stopped")
-                return False
+                return False, detail
             # 停止仍在运行的任务
             task.stop_flag.set()
             if task.status == "running":
@@ -1461,29 +1462,76 @@ class TaskManager:
             self.tasks.pop(task_id, None)
             if self._selected_task_id == task_id:
                 self._selected_task_id = ""
-        if delete_file and task.output_file:
+        if delete_file:
             try:
-                # 安全校验: 只允许删除输出目录下的 .txt 文件, 防误删任意路径
-                from _path_utils import resolve_output_dir
+                from _path_utils import resolve_output_dir, get_default_output_dir
+                from 本地文件清理 import 清理本地产物
                 out_dir = resolve_output_dir(task.output_dir)
-                fp = os.path.abspath(task.output_file)
-                if (os.path.isfile(fp)
-                        and os.path.normcase(os.path.abspath(out_dir))
-                        == os.path.normcase(os.path.dirname(fp))
-                        and fp.lower().endswith('.txt')):
-                    os.remove(fp)
+                default_out = get_default_output_dir()
+                allowed_roots = [out_dir, default_out]
+                品类 = getattr(task, '品类', '小说') or '小说'
+                target = (task.output_file or '').strip()
+                # 兼容已中断/未落盘 output_file 的任务：按安全单段书名反查输出目录中的半成品/检查点
+                if not target:
+                    title = (task.title or '').strip()
+                    if (title and title not in ('未知', 'novel', 'book')
+                            and not any(ch in title for ch in '/\\:*?"<>|')):
+                        if 品类 == '漫画':
+                            for cand in (os.path.join(out_dir, '漫画', title),
+                                         os.path.join(out_dir, title)):
+                                if os.path.isdir(cand):
+                                    target = cand
+                                    break
+                        else:
+                            cand_txt = os.path.join(out_dir, f'{title}.txt')
+                            if (os.path.exists(cand_txt)
+                                    or os.path.exists(cand_txt + '.checkpoint.json')
+                                    or os.path.exists(os.path.join(out_dir, f'{title}.checkpoint.json'))):
+                                target = cand_txt
+                if target:
+                    detail = 清理本地产物(target, allowed_roots=allowed_roots, 品类=品类)
                     if app_log is not None:
-                        app_log.info(f"任务{task_id}", f"已删除源文件: {fp}")
-                else:
+                        if detail.get('总数'):
+                            app_log.info(
+                                f"任务{task_id}",
+                                f"已将 {detail['总数']} 个本地文件移入回收站: "
+                                f"{', '.join(os.path.basename(p) for p in detail['已删除'])}"
+                            )
+                        elif detail.get('跳过'):
+                            app_log.warn(f"任务{task_id}", f"目标路径不在输出目录内, 跳过删除: {target}")
+                        if detail.get('失败'):
+                            app_log.error(f"任务{task_id}", f"部分本地文件移入回收站失败: {detail['失败']}")
+                # 同步清理书架记录，避免书库残留幽灵元信息
+                try:
+                    import 书架 as _shelf
+                    if task.url:
+                        _shelf.移除(task.url, 品类=品类)
+                    if target:
+                        _shelf.按路径移除(target)
+                except Exception as _se:
                     if app_log is not None:
-                        app_log.warn(f"任务{task_id}", f"源文件不在输出目录或非txt, 跳过删除: {fp}")
+                        app_log.debug(f"任务{task_id}", f"同步清理书架记录失败: {type(_se).__name__}: {_se}")
             except Exception as e:
+                detail['失败'].append({'路径': task.output_file or '', '文件名': os.path.basename(task.output_file or ''), '错误': str(e)})
                 if app_log is not None:
-                    app_log.error(f"任务{task_id}", f"删除源文件失败: {e}")
+                    app_log.error(f"任务{task_id}", f"删除本地文件失败: {e}")
         if app_log is not None:
-            app_log.info(f"任务{task_id}", f"任务已删除: {task_id} (删文件={delete_file})")
+            app_log.info(f"任务{task_id}", f"任务已删除: {task_id} (删文件={delete_file}, 已删={detail.get('总数', 0)})")
         self._保存任务历史()   # 删除后同步历史 (防止已删条目重启后"复活")
-        return True
+        return True, detail
+
+    def delete_task(self, task_id: str, delete_file: bool = False) -> bool:
+        """删除任务 (从任务列表移除)。
+
+        Args:
+            task_id: 任务 ID
+            delete_file: True 时同时将该任务已下载的主文件及同源附属产物移入系统回收站
+
+        Returns:
+            bool: 是否删除成功
+        """
+        ok, _ = self.delete_task_ex(task_id, delete_file=delete_file)
+        return ok
 
     def get_task_params(self, task_id: str) -> dict:
         """获取任务创建参数 (供"重新下载"复用)"""

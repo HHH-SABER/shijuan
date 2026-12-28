@@ -118,6 +118,27 @@ def 移除(目录URL: str, 品类: str = None) -> bool:
         return 保存(留)
 
 
+def 按路径移除(输出文件: str) -> bool:
+    """按输出文件（或漫画目录）绝对路径从书架移除记录，命中并落盘返回 True。"""
+    target = (输出文件 or '').strip()
+    if not target:
+        return False
+    norm_target = os.path.normcase(os.path.abspath(target))
+    with _io_lock:
+        items = 加载()
+        留 = []
+        removed = False
+        for it in items:
+            out = (it.get('输出文件') or '').strip()
+            if out and os.path.normcase(os.path.abspath(out)) == norm_target:
+                removed = True
+                continue
+            留.append(it)
+        if not removed:
+            return False
+        return 保存(留)
+
+
 def 列出(品类: str = None) -> list:
     """返回书架清单副本 (按最后更新倒序, 可选按品类过滤)"""
     items = 加载()
