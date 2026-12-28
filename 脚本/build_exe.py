@@ -203,24 +203,38 @@ _DIST_USER_DIRS = ('抓取结果',)
 _DIST_USER_FILES = ('站点配置.json', 'captcha_config.json', '网站清单.txt')
 
 
-def 保护dist用户数据(dist: str) -> str:
-    """把 dist 内用户运行时数据移入临时 stash 目录。
+def 保护dist用户数据(dist: str, subdirs: tuple = ('拾卷',)) -> str:
+    """把 dist 内用户运行时数据移入临时 stash 目录（同时兼容 onefile 与 onedir）。
 
-    ⚠️ 2026-10-06 修复: stash 必须与 dist **同盘**。旧实现用
-    `tempfile.mkdtemp()`(落在 C: 盘), 而工作区在别的盘 → `shutil.move` 跨盘只能
-    "复制 + 删除源"; 用户在**运行程序**时 `dist/抓取结果/xxx.txt` 会被周期性读取、
-    产生瞬时锁 → 删除失败 → **整个打包中止**(2026-10-06 连续两次实测)。
-    现改为: ① stash 放工作区 `.runtime/`(同盘) → 通常一次原子改名即可;
-    ② 改名仍失败时退化为**只复制、不删除源** —— 源文件随后由 dist 清理删除,
-    构建结束由 stash 还原, 数据不丢; 锁不再是打包的阻断点。
+    onefile 产物运行时数据在 `dist/` 根目录；onedir 产物运行时数据在
+    `dist/<exe_name>/` 子目录（默认 `dist/拾卷/`）。两者均按相对路径暂存，
+    构建完成后按原相对路径恢复，彻底避免重打包清空用户已抓书目与配置。
+
+    ⚠️ 2026-10-06 修复: stash 必须与 dist **同盘**（工作区 `.runtime/`）。
+    改名失败时退化为只复制、不删除源，避免运行期文件锁阻断打包。
 
     Returns:
         stash 目录路径; 无可保护内容时返回 ''。
     """
-    条目 = [name for name in _DIST_USER_DIRS
-            if os.path.isdir(os.path.join(dist, name))]
-    条目 += [name for name in _DIST_USER_FILES
-             if os.path.isfile(os.path.join(dist, name))]
+    # 收集待保护的相对路径列表（同时覆盖 dist/ 与 dist/<sub_dir>/）
+    条目: list[str] = []
+    scan_prefixes = ['']
+    for sub in (subdirs or ()):
+        sub = (sub or '').strip().strip('/\\')
+        if sub and os.path.isdir(os.path.join(dist, sub)) and sub not in scan_prefixes:
+            scan_prefixes.append(sub)
+
+    for prefix in scan_prefixes:
+        base = os.path.join(dist, prefix) if prefix else dist
+        for name in _DIST_USER_DIRS:
+            if os.path.isdir(os.path.join(base, name)):
+                rel = os.path.join(prefix, name) if prefix else name
+                条目.append(rel)
+        for name in _DIST_USER_FILES:
+            if os.path.isfile(os.path.join(base, name)):
+                rel = os.path.join(prefix, name) if prefix else name
+                条目.append(rel)
+
     if not 条目:
         return ''
     暂存根 = os.path.join(os.path.dirname(os.path.abspath(dist)), '.runtime')
@@ -231,12 +245,13 @@ def 保护dist用户数据(dist: str) -> str:
             暂存根 = None      # 极端只读环境 → 退回系统临时目录 (至少不比旧行为差)
             log(f"[WARN] 无法创建同盘暂存目录, 退回系统临时目录: {type(_e).__name__}")
     stash = tempfile.mkdtemp(prefix='dist_stash_', dir=暂存根)
-    for name in 条目:
-        源 = os.path.join(dist, name)
-        目标 = os.path.join(stash, name)
+    for rel in 条目:
+        源 = os.path.join(dist, rel)
+        目标 = os.path.join(stash, rel)
+        os.makedirs(os.path.dirname(目标), exist_ok=True)
         try:
             shutil.move(源, 目标)
-            log(f"[PRESERVE] 已暂存用户数据: {name}")
+            log(f"[PRESERVE] 已暂存用户数据: {rel}")
             continue
         except Exception as e:
             首次错误 = e
@@ -246,38 +261,52 @@ def 保护dist用户数据(dist: str) -> str:
                 shutil.copytree(源, 目标, dirs_exist_ok=True)
             else:
                 shutil.copy2(源, 目标)
-            log(f"[PRESERVE] 已暂存(复制)用户数据: {name} —— 直接移动失败, 已退化复制: "
+            log(f"[PRESERVE] 已暂存(复制)用户数据: {rel} —— 直接移动失败, 已退化复制: "
                 f"{type(首次错误).__name__}: {首次错误}")
         except Exception as e2:
             恢复dist用户数据(dist, stash)
-            raise RuntimeError(f"暂存 {name} 失败，已中止 dist 清理；剩余原件保留在 {stash}: {e2}") from e2
+            raise RuntimeError(f"暂存 {rel} 失败，已中止 dist 清理；剩余原件保留在 {stash}: {e2}") from e2
     return stash
 
 
+def _合并恢复项(src: str, dst: str, label: str) -> None:
+    """将单个文件或目录从 stash 合并恢复到 dst，已有同名文件不覆盖。"""
+    try:
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.isdir(src) and os.path.isdir(dst):
+            for root, _dirs, files in os.walk(src):
+                rel = os.path.relpath(root, src)
+                target = os.path.join(dst, rel) if rel != '.' else dst
+                os.makedirs(target, exist_ok=True)
+                for fn in files:
+                    fsrc = os.path.join(root, fn)
+                    fdst = os.path.join(target, fn)
+                    if not os.path.exists(fdst):
+                        shutil.move(fsrc, fdst)
+        elif not os.path.exists(dst):
+            shutil.move(src, dst)
+        log(f"[PRESERVE] 已恢复用户数据: {label}")
+    except Exception as e:
+        log(f"[WARN] 恢复 {label} 失败: {e}")
+
+
 def 恢复dist用户数据(dist: str, stash: str) -> None:
-    """把 stash 中的用户数据恢复回 dist; 同名已存在时不覆盖 (构建不生成它们)。"""
+    """把 stash 中的用户数据恢复回 dist（同时兼容 onefile 根目录与 onedir 子目录）。
+    同名已存在时不覆盖 (构建不生成用户正文/手改配置)。"""
     if not stash or not os.path.isdir(stash):
         return
+    保护名 = set(_DIST_USER_DIRS) | set(_DIST_USER_FILES)
     for name in os.listdir(stash):
         src = os.path.join(stash, name)
         dst = os.path.join(dist, name)
-        try:
-            if os.path.isdir(src) and os.path.isdir(dst):
-                # 目录级合并: 逐文件搬移, 已存在的不覆盖
-                for root, _dirs, files in os.walk(src):
-                    rel = os.path.relpath(root, src)
-                    target = os.path.join(dst, rel) if rel != '.' else dst
-                    os.makedirs(target, exist_ok=True)
-                    for fn in files:
-                        fsrc = os.path.join(root, fn)
-                        fdst = os.path.join(target, fn)
-                        if not os.path.exists(fdst):
-                            shutil.move(fsrc, fdst)
-            elif not os.path.exists(dst):
-                shutil.move(src, dst)
-            log(f"[PRESERVE] 已恢复用户数据: {name}")
-        except Exception as e:
-            log(f"[WARN] 恢复 {name} 失败: {e}")
+        if name in 保护名 or not os.path.isdir(src):
+            _合并恢复项(src, dst, name)
+        else:
+            # onedir 子目录（如 拾卷/）：逐个恢复其内部受保护条目
+            for sub_name in os.listdir(src):
+                sub_src = os.path.join(src, sub_name)
+                sub_dst = os.path.join(dst, sub_name)
+                _合并恢复项(sub_src, sub_dst, os.path.join(name, sub_name))
     # 冲突或恢复失败的原件必须保留；只移除已搬空的目录。
     for root, dirs, files in os.walk(stash, topdown=False):
         if not os.listdir(root):
@@ -453,7 +482,7 @@ def main():
                 return 3
     _dist_stash = ''   # 用户运行时数据 stash (见 保护dist用户数据/恢复dist用户数据)
     if os.path.isdir(dist) and not os.environ.get("WBC_SKIP_CLEAN"):
-        _dist_stash = 保护dist用户数据(dist)
+        _dist_stash = 保护dist用户数据(dist, subdirs=(exe_name,))
         log("[CLEAN] Remove previous dist/")
         shutil.rmtree(dist, ignore_errors=True)
     build_dir = os.path.join(ROOT, "build")

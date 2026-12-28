@@ -230,5 +230,92 @@ class Test爬虫系统代理回退(unittest.TestCase):
             sp.close()
 
 
+class Test单步内联AJAX与同域翻页(unittest.TestCase):
+    def test_解析内联AJAX正文URL_函数拼接与调用(self):
+        html = """
+        <html><body>
+          <div id="chapter_content">加载中...</div>
+          <script>
+            function ajaxGetContent(chapid) {
+              $.get("/_getcontent.php?id="+chapid+"&v=abc123XYZ", function(data){
+                $('#chapter_content').html("<p>"+data+"</p>");
+              });
+            }
+            ajaxGetContent("91106");
+          </script>
+        </body></html>
+        """
+        got = 爬虫._解析内联AJAX正文URL(html, 'https://novel.example/m/read-91106.html')
+        self.assertEqual(got, 'https://novel.example/_getcontent.php?id=91106&v=abc123XYZ')
+
+    def test_解析内联AJAX正文URL_拒绝跨域与静态资源(self):
+        html = """
+        <html><body><script>
+          $.get("https://tracker.other.test/getcontent.php?id=1");
+          $.get("/static/content.js");
+        </script></body></html>
+        """
+        self.assertEqual(爬虫._解析内联AJAX正文URL(html, 'https://novel.example/m/read-1.html'), '')
+
+    def test_内联AJAX遇readerror自动降档并刷新独立PHPSESSID自愈(self):
+        with patch('os.path.isfile', return_value=False):
+            sp = 爬虫.NovelSpider('https://novel.example')
+        sp._反爬检测器 = None
+        sp._speed_ctrl = MagicMock()
+        try:
+            sp.session.cookies.set('PHPSESSID', 'shared_old_sid')
+            sp.session.cookies.set('waf_pass', 'keep_me')
+            page_html_1 = '<script>function ajaxGetContent(cid){$.get("/_getcontent.php?id="+cid+"&v=t1");} ajaxGetContent("10");</script>'
+            page_html_2 = '<script>function ajaxGetContent(cid){$.get("/_getcontent.php?id="+cid+"&v=t2");} ajaxGetContent("10");</script>'
+            pages = [_make_resp(text=page_html_1, url='https://novel.example/m/read-10.html'),
+                     _make_resp(text=page_html_2, url='https://novel.example/m/read-10.html')]
+            ajax_resps = [
+                _make_resp(text='readerror', url='https://novel.example/_getcontent.php?id=10&v=t1'),
+                _make_resp(text='<p>第一段完整正文内容，用于验证刷新会话后能正常抓取。</p><p>第二段继续推进剧情发展。</p>',
+                           url='https://novel.example/_getcontent.php?id=10&v=t2'),
+            ]
+            with patch.object(sp, '_get_with_js_challenge', side_effect=pages), \
+                 patch.object(sp, '_发GET带系统代理回退', side_effect=ajax_resps), \
+                 patch('爬虫.validate_public_url'), \
+                 patch('爬虫.time.sleep'):
+                content = sp._extract_ajax_inline_get_generic('https://novel.example/m/read-10.html', {})
+            self.assertIn('第一段完整正文内容', content)
+            self.assertIn('第二段继续推进剧情发展', content)
+            sp._speed_ctrl.note_risk.assert_called_with('rate_limit')
+            self.assertIsNone(sp.session.cookies.get('PHPSESSID'))
+            self.assertEqual(sp.session.cookies.get('waf_pass'), 'keep_me')
+            self.assertTrue(getattr(sp.session, '_独立会话id', False))
+        finally:
+            sp.close()
+
+    def test_目录翻页拒绝外站查看更多双箭头广告链接(self):
+        with patch('os.path.isfile', return_value=False):
+            sp = 爬虫.NovelSpider('https://novel.example')
+        try:
+            p1 = """
+            <html><body>
+              <a href="https://ads.other.test/nav">查看更多>></a>
+              <ul>
+                <li><a href="read-101.html">第01章 启程</a></li>
+                <li><a href="read-102.html">第02章 探索</a></li>
+                <li><a href="read-103.html">第03章 归来</a></li>
+              </ul>
+            </body></html>
+            """
+            visited = []
+
+            def _fake_inspect(u, polite_delay=True):
+                visited.append(u)
+                return BeautifulSoup(p1, 'lxml')
+
+            with patch.object(sp, '_parse_catalog_by_site', return_value=None), \
+                 patch.object(sp, 'inspect_page', side_effect=_fake_inspect):
+                chaps = sp.get_chapter_list('https://novel.example/m/chapter.php?id=12', sort_chapters=True)
+            self.assertEqual(len(chaps), 3)
+            self.assertFalse(any('ads.other.test' in u for u in visited))
+        finally:
+            sp.close()
+
+
 if __name__ == '__main__':
     unittest.main()

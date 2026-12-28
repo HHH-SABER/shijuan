@@ -540,6 +540,102 @@ def _站点策略(catalog_url, 阶段, **上下文):
     return 适配器策略(catalog_url, 阶段, **上下文)
 
 
+_内联AJAX正文关键词_RE = re.compile(
+    r'(?:getcontent|content|chapter|gettxt|readtext|noveltext|ajax[_-]?content|chap)',
+    re.I,
+)
+_内联AJAX静态后缀_RE = re.compile(
+    r'\.(?:js|css|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|mp4|mp3)(?:$|\?)',
+    re.I,
+)
+
+
+def _解析内联AJAX正文URL(html: str, page_url: str) -> str:
+    """从章节页内联 <script> 提取同域单步异步正文加载 URL（纯函数，零域名特判）。
+
+    支持两类通用前端模式:
+      A. 函数定义 + 调用拼接:
+         function ajaxGetContent(id){ $.get("/_getcontent.php?id="+id+"&v=tok", ...) }
+         ajaxGetContent("91106");
+      B. 直接字面量异步正文请求:
+         $.get("/api/getcontent.php?id=91106&v=tok", ...) / fetch(...) / $.ajax({url: ...})
+
+    安全护栏:
+      - 仅扫描 <script> 块；
+      - 严格要求与 page_url 同域且非静态资源、非自身页；
+      - 未命中返回 ''。
+    """
+    if not html or not page_url:
+        return ''
+    from urllib.parse import urljoin, urlsplit
+
+    page_sp = urlsplit(page_url)
+    page_host = (page_sp.netloc or '').lower()
+    if not page_host:
+        return ''
+
+    scripts = re.findall(r'<script\b[^>]*>(.*?)</script>', html, flags=re.I | re.S)
+    if not scripts:
+        return ''
+    joined = '\n'.join(scripts)
+
+    def _校验并返回(rel_url: str) -> str:
+        rel_url = (rel_url or '').strip()
+        if not rel_url or rel_url.startswith(('javascript:', '#', 'data:')):
+            return ''
+        if _内联AJAX静态后缀_RE.search(rel_url):
+            return ''
+        abs_url = urljoin(page_url, rel_url)
+        sp = urlsplit(abs_url)
+        if sp.scheme not in ('http', 'https'):
+            return ''
+        if (sp.netloc or '').lower() != page_host:
+            return ''
+        if abs_url.rstrip('/') == page_url.rstrip('/'):
+            return ''
+        return abs_url
+
+    # 形态 A: function fn(param) { ... ($.get|jQuery.get|fetch|url:) ("pre" + param [+ "suf"]) ... } + fn("val")
+    # 不依赖 [^}] 截断，允许函数体内含嵌套花括号（如回调 function(data){ if(...){...} }）
+    fn_pat = re.compile(
+        r'function\s+([A-Za-z_]\w*)\s*\(\s*([A-Za-z_]\w*)\s*\)\s*\{([\s\S]{0,600}?)'
+        r'(?:\$\.get|jQuery\.get|fetch|url\s*:)\s*\(?\s*'
+        r'["\']([^"\'\r\n]+)["\']\s*\+\s*\2'
+        r'(?:\s*\+\s*["\']([^"\'\r\n]*)["\'])?',
+    )
+    for fm in fn_pat.finditer(joined):
+        fn_name, param_name, _prefix_body, pre, suf = fm.groups()
+        suf = suf or ''
+        if not _内联AJAX正文关键词_RE.search(pre + suf) and 'content' not in fn_name.lower():
+            continue
+        # 在同页脚本中找该函数的实际调用参数（排除 function 定义行本身）
+        call_pat = re.compile(
+            r'(?<!function\s)\b' + re.escape(fn_name)
+            + r'\s*\(\s*["\']?([A-Za-z0-9_\-]+)["\']?\s*\)'
+        )
+        for cm in call_pat.finditer(joined):
+            val = cm.group(1)
+            if val == param_name:
+                continue
+            cand = _校验并返回(f'{pre}{val}{suf}')
+            if cand:
+                return cand
+
+    # 形态 B: 直接字面量异步 GET/fetch 正文接口
+    lit_pat = re.compile(
+        r'(?:\$\.get|jQuery\.get|fetch)\s*\(\s*["\']([^"\'\r\n]+)["\']'
+        r'|\burl\s*:\s*["\']([^"\'\r\n]+)["\']'
+    )
+    for lm in lit_pat.finditer(joined):
+        rel = lm.group(1) or lm.group(2) or ''
+        if not _内联AJAX正文关键词_RE.search(rel):
+            continue
+        cand = _校验并返回(rel)
+        if cand:
+            return cand
+    return ''
+
+
 def _resolve_novel_paths(catalog_url):
     r"""按规则计算小说路径前缀 (第 4 批重构抽出; Wave 2 ③ 已外置站分支)。
 
@@ -2198,11 +2294,21 @@ class NovelSpider:
             page_urls = [effective_catalog_url]
 
             # 查找分页链接 (仅识别明确的"下一页"文本; "下章/下一章节"指向下一章, 会误判分页)
+            from urllib.parse import urlsplit as _cat_urlsplit
+            _cat_host = (_cat_urlsplit(effective_catalog_url).netloc or '').lower()
+
             def _合法下一页href(link_tag) -> str:
                 if not link_tag:
                     return ''
                 raw_href = (link_tag.get('href') or '').strip()
                 if not raw_href or raw_href.startswith('#') or raw_href.lower().startswith('javascript:'):
+                    return ''
+                # 严格要求下一页链接同域，避免文本含 ">>" 的外站广告（如 "查看更多>>"）被当目录分页抓取
+                _abs = urljoin(effective_catalog_url, raw_href)
+                _sp = _cat_urlsplit(_abs)
+                if _sp.scheme not in ('http', 'https'):
+                    return ''
+                if _cat_host and (_sp.netloc or '').lower() != _cat_host:
                     return ''
                 return raw_href
 
@@ -2931,6 +3037,10 @@ class NovelSpider:
             if re.search(r'/api/read_sign\.php', html):
                 _log.info("[通用检测] ✅ 识别到 AJAX 两步加载特征 (/api/read_sign.php)")
                 return 'ajax_two_step'
+            # 2b. 单步内联 AJAX 正文加载 (如 $.get("/_getcontent.php?id="+chapid+"&v=..."))
+            if _解析内联AJAX正文URL(html, url):
+                _log.info("[通用检测] ✅ 识别到单步内联 AJAX 正文加载特征")
+                return 'ajax_inline_get'
             # 3. HTML 选择器 (尝试常见容器能否提取到足够文本)
             soup = BeautifulSoup(html, 'lxml')
             selectors = ['div.content', 'div.word_read', 'div.info_dv1.ov', 'div#txt',
@@ -3211,6 +3321,121 @@ class NovelSpider:
             return '\n'.join(lines)
         except Exception as e:
             _log.info(f"[通用提取-ajax] ❌ AJAX 两步加载失败: {e}")
+            return ''
+
+    def _extract_ajax_inline_get_generic(self, url, headers):
+        """通用单步内联 AJAX 正文提取 (不依赖域名)。
+
+        适用于页面静态容器为空、由内联 JS 经 $.get / $.ajax / fetch 动态拉取
+        同域正文接口的站点。若并发共享 PHPSESSID 撞上源站 token 覆盖或软限频
+        (readerror / <=16B 空体), 自动触发速度自适应降档并仅清当前线程的
+        PHPSESSID 重新取页与新鲜 token 重试一次。
+        """
+        from 字符集探测 import 解码 as _探测解码
+
+        def _取页html(强制绕缓存: bool = False) -> str:
+            if 强制绕缓存:
+                with self._resp_cache_lock:
+                    self._resp_cache.pop(url, None)
+            resp = self._get_with_js_challenge(url, headers)
+            if resp is None:
+                return ''
+            try:
+                txt, _ = _探测解码(resp.content)
+                return txt
+            except Exception:
+                resp.encoding = resp.apparent_encoding
+                return resp.text or ''
+
+        try:
+            for attempt in range(2):
+                html = _取页html(强制绕缓存=(attempt > 0))
+                if len(html.strip()) <= 16:
+                    _spd = getattr(self, '_speed_ctrl', None)
+                    if _spd is not None:
+                        _spd.note_risk('rate_limit')
+                    if attempt == 0:
+                        _log.info(f"[通用提取-内联ajax] 页面返回极短空体({len(html.strip())}字), 降档退避后重试")
+                        time.sleep(1.5)
+                        continue
+                    return ''
+
+                ajax_url = _解析内联AJAX正文URL(html, url)
+                if not ajax_url:
+                    _log.info(f"[通用提取-内联ajax] 未解析到同域异步正文 URL: {url}")
+                    return ''
+                validate_public_url(ajax_url)
+
+                ajax_headers = dict(headers) if headers else {}
+                ajax_headers['Referer'] = url
+                ajax_headers['X-Requested-With'] = 'XMLHttpRequest'
+                ajax_resp = self._发GET带系统代理回退(ajax_url, headers=ajax_headers, timeout=20)
+                if ajax_resp is None or getattr(ajax_resp, 'status_code', 0) != 200:
+                    _log.info(f"[通用提取-内联ajax] 异步正文响应异常: HTTP {getattr(ajax_resp, 'status_code', 'None')}")
+                    if attempt == 0:
+                        time.sleep(1.2)
+                        continue
+                    return ''
+
+                try:
+                    body_html, _ = _探测解码(ajax_resp.content)
+                except Exception:
+                    ajax_resp.encoding = ajax_resp.apparent_encoding
+                    body_html = ajax_resp.text or ''
+
+                stripped = body_html.strip()
+                lower_body = stripped.lower()
+                # PHP 共享 PHPSESSID 覆盖 token (readerror) 或软限频空体
+                if len(stripped) <= 30 and (
+                    not stripped or lower_body in ('readerror', 'error', 'fail', 'invalid', 'denied')
+                    or len(stripped) <= 16
+                ):
+                    _spd = getattr(self, '_speed_ctrl', None)
+                    if _spd is not None:
+                        _spd.note_risk('rate_limit')
+                    if attempt == 0:
+                        _log.info(f"[通用提取-内联ajax] 命中软限频/会话失效({stripped[:24]!r}), 刷新独立 PHPSESSID 并降档重试")
+                        for _ck_name in ('PHPSESSID', 'phpsessid'):
+                            try:
+                                self.session.cookies.pop(_ck_name, None)
+                            except Exception as _e_ck:
+                                _log.debug(f'裸 except 吞异常: {type(_e_ck).__name__}: {_e_ck}')
+                        try:
+                            setattr(self.session, '_独立会话id', True)
+                        except Exception as _e_attr:
+                            _log.debug(f'裸 except 吞异常: {type(_e_attr).__name__}: {_e_attr}')
+                        time.sleep(1.5)
+                        continue
+                    return ''
+
+                c_soup = BeautifulSoup(body_html, 'lxml')
+                for bad in c_soup(['script', 'style', 'noscript', 'iframe', 'ins']):
+                    bad.decompose()
+                ps = c_soup.find_all('p')
+                if ps:
+                    parts = []
+                    for p in ps:
+                        for br in p.find_all('br'):
+                            br.replace_with('\n')
+                        for seg in p.get_text().split('\n'):
+                            t = seg.strip()
+                            if t and not _is_ad_line(t):
+                                parts.append(t)
+                    if parts:
+                        _log.info(f"[通用提取-内联ajax] 成功提取 {len(parts)} 段 ({sum(len(x) for x in parts)} 字符)")
+                        return '\n\n'.join(parts)
+
+                for br in c_soup.find_all('br'):
+                    br.replace_with('\n')
+                raw_text = c_soup.get_text('\n', strip=True)
+                lines = [ln.strip() for ln in raw_text.split('\n') if ln.strip() and not _is_ad_line(ln.strip())]
+                if lines:
+                    _log.info(f"[通用提取-内联ajax] 纯文本提取 {len(lines)} 段 ({sum(len(x) for x in lines)} 字符)")
+                    return '\n\n'.join(lines)
+                return ''
+            return ''
+        except Exception as e:
+            _log.info(f"[通用提取-内联ajax] ❌ 单步内联 AJAX 提取失败: {e}")
             return ''
 
     def deduplicate_paragraphs(self, content):
@@ -4156,6 +4381,10 @@ class NovelSpider:
                 if page_index == 0:
                     _log.info("[通用检测] 检测到 AJAX 两步加载, 走通用 AJAX 提取路径")
                 generic_content = self._extract_ajax_two_step_generic(current_url, headers)
+            elif self._detected_pattern == 'ajax_inline_get':
+                if page_index == 0:
+                    _log.info("[通用检测] 检测到单步内联 AJAX 正文加载, 走通用内联 AJAX 提取路径")
+                generic_content = self._extract_ajax_inline_get_generic(current_url, headers)
             elif self._detected_pattern == 'html_selector':
                 if page_index == 0:
                     _log.info("[通用检测] 检测到 HTML 选择器模式, 走通用提取路径")
@@ -4200,6 +4429,19 @@ class NovelSpider:
                 total_content += _追加
                 _log.info(f"[通用提取] 第{page_index+1}页: ✅ 合并, 累计 {len(total_content)} 字符")
                 success = True
+                # 单步内联 AJAX 通常一次返回整章完整正文；若页面不含明确章节内分页链接，
+                # 提前结束避免多发必然 404 的 _1.html 探测请求，降低源站限频风险
+                if self._detected_pattern == 'ajax_inline_get' and page_index == 0 and len(page_text) >= 150:
+                    with self._resp_cache_lock:
+                        _cached_page = self._resp_cache.get(current_url)
+                    _raw_phtml = ''
+                    if _cached_page is not None:
+                        try:
+                            _raw_phtml = _cached_page[1].text or ''
+                        except Exception:
+                            _raw_phtml = ''
+                    if not re.search(r'>\s*(?:下一页|下一頁|下页)\s*<', _raw_phtml):
+                        break
                 page_index += 1
                 continue
 
@@ -5339,7 +5581,14 @@ class NovelSpider:
                 self._temp_sessions.append(new_session)
         else:
             # 同步主 Session 中途新获得的 cookie 与代理策略 (合并式更新, 不清线程已有 cookie)
-            new_session.cookies.update(main_session.cookies)
+            # 若当前 worker 已为避免 PHP 共享会话 token 覆盖而刷新独立 PHPSESSID, 同步时跳过会话 ID
+            if getattr(new_session, '_独立会话id', False):
+                for _ck in main_session.cookies:
+                    if str(getattr(_ck, 'name', '')).lower() in ('phpsessid',):
+                        continue
+                    new_session.cookies.set_cookie(_ck)
+            else:
+                new_session.cookies.update(main_session.cookies)
             if not getattr(self, '_有显式代理', False) and new_session.proxies != main_session.proxies:
                 new_session.proxies.clear()
                 new_session.proxies.update(main_session.proxies)

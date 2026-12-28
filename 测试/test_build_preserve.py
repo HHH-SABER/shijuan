@@ -104,6 +104,39 @@ class Test保护与恢复dist用户数据(unittest.TestCase):
         build_exe.恢复dist用户数据(self.dist, 'Z:/不存在的目录')  # 不存在
         self.assertTrue(os.path.isfile(Path(self.dist, '站点配置.json')))
 
+    def test_onedir子目录用户数据保护与恢复往返(self):
+        import shutil as _sh
+        od = tempfile.mkdtemp(prefix='preserve_onedir_')
+        self.addCleanup(lambda: _强行清理(od))
+        app_dir = Path(od, '拾卷')
+        (app_dir / '抓取结果' / '分卷').mkdir(parents=True)
+        (app_dir / '抓取结果' / '书A.txt').write_text('正文A', encoding='utf-8')
+        (app_dir / '抓取结果' / '分卷' / '报告.md').write_text('报告内容', encoding='utf-8')
+        (app_dir / 'captcha_config.json').write_text('{"request_proxy": "http://127.0.0.1:7897"}', encoding='utf-8')
+        (app_dir / '站点配置.json').write_text('[{"name": "custom"}]', encoding='utf-8')
+        (app_dir / '网站清单.txt').write_text('# 用户台账\nhttps://a.example\n', encoding='utf-8')
+        (app_dir / '拾卷.exe').write_bytes(b'MZ-old')
+
+        stash = build_exe.保护dist用户数据(od, subdirs=('拾卷',))
+        self.assertTrue(stash and os.path.isdir(stash))
+        self.assertFalse((app_dir / '抓取结果').exists())
+        self.assertFalse((app_dir / 'captcha_config.json').exists())
+        self.assertTrue((app_dir / '拾卷.exe').is_file())
+
+        # 模拟 onedir 重建（清空 dist 后 PyInstaller 重建 dist/拾卷 与新 exe）
+        _sh.rmtree(od)
+        app_dir.mkdir(parents=True)
+        (app_dir / '拾卷.exe').write_bytes(b'MZ-new')
+
+        build_exe.恢复dist用户数据(od, stash)
+        self.assertEqual((app_dir / '抓取结果' / '书A.txt').read_text(encoding='utf-8'), '正文A')
+        self.assertEqual((app_dir / '抓取结果' / '分卷' / '报告.md').read_text(encoding='utf-8'), '报告内容')
+        self.assertIn('7897', (app_dir / 'captcha_config.json').read_text(encoding='utf-8'))
+        self.assertEqual((app_dir / '站点配置.json').read_text(encoding='utf-8'), '[{"name": "custom"}]')
+        self.assertIn('https://a.example', (app_dir / '网站清单.txt').read_text(encoding='utf-8'))
+        self.assertEqual((app_dir / '拾卷.exe').read_bytes(), b'MZ-new')
+        self.assertFalse(os.path.isdir(stash))
+
 
 def _强行清理(path):
     import shutil
